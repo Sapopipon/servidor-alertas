@@ -12,9 +12,12 @@ Tu dirección será: https://tradin.conectando.top  (dominio en Cloudflare con p
    - cd /opt/servidor && npm install
 
 2) Crear usuarios (tú decides quién entra)
-   node server.js adduser mario clave123 30    (30 = días de duración)
+   node server.js adduser mario clave123 30 2  (30 = días, 2 = dispositivos)
    node server.js renew mario 30               (suma días)
    node server.js lock mario                   (bloquea / desbloquea)
+   node server.js conn                         (quién tiene sesión abierta)
+   node server.js kick mario                   (cierra sus sesiones)
+   node server.js setdev mario 3               (cambia su límite de dispositivos)
    node server.js list                         (usuario|vence|días|estado)
    node server.js deluser mario                (quita el acceso al instante)
 

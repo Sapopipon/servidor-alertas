@@ -22,10 +22,14 @@ const today = () => ymd(new Date());
 const addDays = (s, n) => { const d = new Date(s + 'T12:00:00'); d.setDate(d.getDate() + n); return ymd(d); };
 const daysLeft = e => Math.round((new Date(e + 'T12:00:00') - new Date(today() + 'T12:00:00')) / 864e5);
 const isActive = r => !!r && !r.locked && (!r.exp || r.exp >= today());
+const DEFAULT_MAXDEV = parseInt(process.env.DEFAULT_MAXDEV || '2', 10);
+const SESS_IDLE = 3 * 864e5;                       // una sesión sin uso por 3 días se libera sola
+const maxOf = r => Number.isInteger(r.maxdev) ? r.maxdev : DEFAULT_MAXDEV;
+const sessAlive = (x, r) => !!r && x.created >= (r.kickBefore || 0) && Date.now() - x.seen < SESS_IDLE;
 const statusOf = r => r.locked ? 'BLOQUEADO' : (r.exp && r.exp < today()) ? 'VENCIDO' : 'ACTIVO';
 
 // ---- Administración de usuarios por línea de comandos (con el servidor encendido o apagado)
-const [, , cmd, a1, a2, a3] = process.argv;
+const [, , cmd, a1, a2, a3, a4] = process.argv;
 if (cmd) {
   const us = rd('users.json', {});
   const dias = n => { const d = parseInt(n, 10); return d >= 1 && d <= 3650 ? d : 30; };
@@ -33,7 +37,7 @@ if (cmd) {
   if (cmd === 'adduser' && a1 && a2) {
     if (has(us, a1)) die('ya existe');
     const salt = crypto.randomBytes(16).toString('hex');
-    us[a1] = { salt, hash: hash(a2, salt), exp: addDays(today(), dias(a3)), locked: false };
+    us[a1] = { salt, hash: hash(a2, salt), exp: addDays(today(), dias(a3)), locked: false, maxdev: /^\d+$/.test(a4 || '') ? Math.min(50, +a4) : DEFAULT_MAXDEV };
     wr('users.json', us); console.log(us[a1].exp);
   } else if (cmd === 'passwd' && a1 && a2) {
     if (!has(us, a1)) die('no existe');
@@ -58,7 +62,27 @@ if (cmd) {
     console.log(Object.keys(us).join('\n'));
   } else if (cmd === 'list') {
     for (const k of Object.keys(us)) { const r = us[k]; console.log([k, r.exp || 'sin-limite', r.exp ? daysLeft(r.exp) : 9999, statusOf(r)].join('|')); }
-  } else die('Uso: node server.js adduser <usuario> <clave> [dias] | passwd | renew <usuario> [dias] | lock | deluser | expired | delall | users | list');
+  } else if (cmd === 'setdev' && a1) {
+    if (!has(us, a1)) die('no existe');
+    if (!/^\d+$/.test(a2 || '') || +a2 > 50) die('numero de 0 a 50');
+    us[a1].maxdev = +a2; wr('users.json', us); console.log(+a2);
+  } else if (cmd === 'kick' && a1) {
+    if (!has(us, a1)) die('no existe');
+    const ss = rd('sessions.json', {}); let n = 0;
+    for (const k of Object.keys(ss)) if (ss[k].u === a1 && sessAlive(ss[k], us[a1])) n++;
+    us[a1].kickBefore = Date.now(); wr('users.json', us); console.log(n);
+  } else if (cmd === 'kickall') {
+    const ss = rd('sessions.json', {}); let n = 0;
+    for (const k of Object.keys(ss)) if (has(us, ss[k].u) && sessAlive(ss[k], us[ss[k].u])) n++;
+    const t = Date.now(); for (const k of Object.keys(us)) us[k].kickBefore = t;
+    wr('users.json', us); console.log(n);
+  } else if (cmd === 'conn') {
+    const ss = rd('sessions.json', {}), now = Date.now();
+    for (const k of Object.keys(ss)) { const x = ss[k]; if (has(us, x.u) && sessAlive(x, us[x.u])) console.log([x.u, x.dev, x.ip, Math.round((now - x.seen) / 1000)].join('|')); }
+  } else if (cmd === 'devs') {
+    const ss = rd('sessions.json', {});
+    for (const k of Object.keys(us)) { let n = 0; for (const i of Object.keys(ss)) if (ss[i].u === k && sessAlive(ss[i], us[k])) n++; console.log([k, n, maxOf(us[k])].join('|')); }
+  } else die('Uso: node server.js adduser <usuario> <clave> [dias] [dispositivos] | passwd | renew | lock | setdev | kick | kickall | conn | devs | deluser | expired | delall | users | list');
   process.exit(0);
 }
 
@@ -78,16 +102,40 @@ let st = rd('state.json', {});
 const save = () => wr('state.json', st);
 const U = u => st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] });
 
-// ---- Sesiones (token firmado; si borras al usuario, deja de valer al instante)
+// ---- Sesiones por dispositivo (las guarda solo el servidor en sessions.json)
+let sess = rd('sessions.json', {}), sessDirty = false;
+const saveSess = () => { sessDirty = false; wr('sessions.json', sess); };
+setInterval(() => { if (sessDirty) saveSess(); }, 15000);
+function purgeSess() {
+  const us = users(); let ch = false;
+  for (const k of Object.keys(sess)) if (!has(us, sess[k].u) || !sessAlive(sess[k], us[sess[k].u])) { delete sess[k]; ch = true; }
+  if (ch) sessDirty = true;
+}
+setInterval(purgeSess, 36e5); purgeSess();
+const devName = ua => {
+  ua = String(ua || '');
+  const os = /iPhone|iPad/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Otro';
+  const br = /Edg\//.test(ua) ? 'Edge' : /Firefox/.test(ua) ? 'Firefox' : /Chrome/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '';
+  return os + (br ? ' ' + br : '');
+};
+
+// ---- Sesiones (token firmado; si borras al usuario o lo expulsas, deja de valer al instante)
 const b64 = s => Buffer.from(s).toString('base64url');
 const sign = s => crypto.createHmac('sha256', cfg.secret).update(s).digest('base64url');
-const mk = u => { const b = b64(JSON.stringify({ u, exp: Date.now() + 30 * 864e5 })); return b + '.' + sign(b); };
+const mk = (u, sid) => { const b = b64(JSON.stringify({ u, sid, exp: Date.now() + 30 * 864e5 })); return b + '.' + sign(b); };
 function who(req) {
   const [b, sg] = (req.headers.authorization || '').replace(/^Bearer /, '').split('.');
   if (!b || !sg) return null;
   const good = sign(b);
   if (sg.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sg), Buffer.from(good))) return null;
-  try { const p = JSON.parse(Buffer.from(b, 'base64url')); return p.exp > Date.now() && has(users(), p.u) && isActive(users()[p.u]) ? p.u : null; }
+  try {
+    const p = JSON.parse(Buffer.from(b, 'base64url')), us = users();
+    if (!(p.exp > Date.now() && has(us, p.u) && isActive(us[p.u]))) return null;
+    const x = sess[p.sid];
+    if (!x || x.u !== p.u || !sessAlive(x, us[p.u])) return null;
+    x.seen = Date.now(); sessDirty = true; req._sid = p.sid;
+    return p.u;
+  }
   catch (e) { return null; }
 }
 
@@ -159,14 +207,19 @@ http.createServer(async (req, res) => {
       const ok = r && crypto.timingSafeEqual(Buffer.from(hash(String(body.pass || ''), r.salt)), Buffer.from(r.hash));
       if (!ok) { f.n++; fails.set(ip, f); return send(401, { error: 'credenciales' }); }
       if (!isActive(r)) return send(403, { error: r.locked ? 'bloqueado' : 'vencido' });
-      return send(200, { token: mk(name) });
+      const mine = Object.keys(sess).filter(k => sess[k].u === name && sessAlive(sess[k], r)).length, mx = maxOf(r);
+      if (mx > 0 && mine >= mx) return send(403, { error: 'limite' });
+      const sid = crypto.randomBytes(12).toString('hex'), now = Date.now();
+      sess[sid] = { u: name, ip, dev: devName(req.headers['user-agent']), created: now, seen: now }; saveSess();
+      return send(200, { token: mk(name, sid) });
     }
 
     const u = who(req);
     if (!u) return send(401, { error: 'auth' });
     const s = U(u);
 
-    if (p === '/api/me') { const ru = users()[u]; return send(200, { user: u, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, data: s.data }); }
+    if (p === '/api/logout' && req.method === 'POST') { delete sess[req._sid]; saveSess(); return send(200, { ok: 1 }); }
+    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, data: s.data }); }
 
     if (p === '/api/alerts' && req.method === 'POST') {
       const a = { id: crypto.randomUUID(), s: String(body.s), p: +body.p, dir: body.dir > 0 ? 1 : -1 };

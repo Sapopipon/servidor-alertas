@@ -97,19 +97,26 @@ pick_user() {
   printf '%s\n' "${names[@]}" | grep -qx -- "$PICKED" || { err "Ese usuario no existe."; return 1; }
 }
 
+INF="inf"; [ "$UTF" -eq 1 ] && INF="∞"
+ago() { local s="$1"; if [ "$s" -lt 60 ]; then echo "${s}s"; elif [ "$s" -lt 3600 ]; then echo "$((s / 60))m"
+  elif [ "$s" -lt 86400 ]; then echo "$((s / 3600))h"; else echo "$((s / 86400))d"; fi; }
+
 u_new() {
   installed || return 1; load_conf
-  local name secret days exp
+  local name secret days exp dev
   ask name " Nombre de usuario (2-32: letras, numeros . _ -): "
   valid_user "$name" || { err "Nombre invalido."; return 1; }
   ask secret " Clave (4-128: letras, numeros . _ @ # % + = -): "
   valid_secret "$secret" || { err "Clave invalida."; return 1; }
   ask days " Dias de duracion [30]: "; days="${days:-30}"
   [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 3650 ] || { err "Dias invalidos (1-3650)."; return 1; }
-  exp="$(node_run adduser "$name" "$secret" "$days" 2>&1)" || { err "No se pudo crear: $exp"; return 1; }
+  ask dev " Dispositivos permitidos [2] (0 = sin limite): "; dev="${dev:-2}"
+  [[ "$dev" =~ ^[0-9]+$ ]] && [ "$dev" -le 50 ] || { err "Numero invalido (0-50)."; return 1; }
+  exp="$(node_run adduser "$name" "$secret" "$days" "$dev" 2>&1)" || { err "No se pudo crear: $exp"; return 1; }
+  [ "$dev" = 0 ] && dev="sin limite"
   echo; hl
-  printf ' %bUsuario :%b %s\n %bClave   :%b %s\n %bVence   :%b %s (%s dias)\n %bApp     :%b %s\n' \
-    "$GY" "$WH" "$name" "$GY" "$WH" "$secret" "$GY" "$WH" "$exp" "$days" "$GY" "$WH" "${APP_URL:-?}"
+  printf ' %bUsuario :%b %s\n %bClave   :%b %s\n %bVence   :%b %s (%s dias)\n %bDisp.   :%b %s\n %bApp     :%b %s\n' \
+    "$GY" "$WH" "$name" "$GY" "$WH" "$secret" "$GY" "$WH" "$exp" "$days" "$GY" "$WH" "$dev" "$GY" "$WH" "${APP_URL:-?}"
   printf '%b' "$C_O"; hl; ok "Usuario creado."
   info "La clave se guarda cifrada: anótala ahora, el panel ya no podrá mostrarla."
 }
@@ -129,7 +136,7 @@ u_passwd() {
   ask secret " Nueva clave: "
   valid_secret "$secret" || { err "Clave invalida."; return 1; }
   r="$(node_run passwd "$PICKED" "$secret" 2>&1)" || { err "No se pudo cambiar: $r"; return 1; }
-  ok "Clave de $PICKED cambiada. Las sesiones abiertas siguen hasta que venzan o cierre sesión."
+  ok "Clave de $PICKED cambiada. Sus sesiones abiertas siguen; usa 'Cerrar sesiones' si quieres que vuelva a entrar."
 }
 
 u_remove() {
@@ -145,14 +152,45 @@ u_lock() {
 
 u_list() {
   installed || return 1
-  local u e left st col n=0
+  local -A DV=(); local u e left st col n=0 c m
+  while IFS='|' read -r u c m; do [ -n "$u" ] || continue; [ "$m" = 0 ] && m="$INF"; DV["$u"]="$c/$m"; done < <(node_run devs)
   while IFS='|' read -r u e left st; do
     [ -n "$u" ] || continue; n=$((n + 1))
     case "$st" in VENCIDO) col="$RD";; BLOQUEADO) col="$YL";; *) col="$GN";; esac
     if [ "$left" -ge 9999 ]; then left="--"; else left="${left}d"; fi
-    printf ' %b%-16s%b %-10s %b%5s%b  %b%s%b\n' "$WH" "$u" "$GY" "$e" "$WH" "$left" "$C_O" "$col" "$st" "$C_O"
+    printf ' %b%-14s%b %-10s %b%5s%b %b%-9s%b %b%s%b\n' "$WH" "$u" "$GY" "$e" "$WH" "$left" "$C_O" "$col" "$st" "$C_O" "$GY" "${DV[$u]:-0/?}" "$C_O"
   done < <(node_run list)
-  [ "$n" -gt 0 ] || warn "No hay usuarios creados."
+  if [ "$n" -eq 0 ]; then warn "No hay usuarios creados."; else info "Ultima columna: dispositivos con sesion abierta / permitidos."; fi
+}
+
+u_online() {
+  installed || return 1
+  local u d ip s n=0 on=0 col lbl
+  while IFS='|' read -r u d ip s; do
+    [ -n "$u" ] || continue; n=$((n + 1))
+    if [ "$s" -lt 180 ]; then col="$GN"; lbl="conectado"; on=$((on + 1)); else col="$GY"; lbl="hace $(ago "$s")"; fi
+    printf ' %b%-12s%b %-13s %b%s%b\n' "$WH" "$u" "$GY" "$d" "$col" "$lbl" "$C_O"
+    printf '   %bIP: %s%b\n' "$GY" "$ip" "$C_O"
+  done < <(node_run conn)
+  if [ "$n" -eq 0 ]; then info "No hay dispositivos con sesion abierta."
+  else printf '\n %bConectados ahora:%b %s   %bSesiones abiertas:%b %s\n' "$GY" "$WH" "$on" "$GY" "$WH" "$n"; fi
+  printf '%b' "$C_O"; info "Conectado = uso la app en los ultimos 3 minutos."
+}
+
+u_kick() {
+  installed || return 1; pick_user || return 1
+  local n; n="$(node_run kick "$PICKED" 2>&1)" && ok "Sesiones cerradas de $PICKED: $n (tendra que volver a entrar)." || err "$n"
+}
+u_setdev() {
+  installed || return 1; pick_user || return 1
+  local v; ask v " Dispositivos permitidos para $PICKED (0 = sin limite): "
+  [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -le 50 ] || { err "Numero invalido (0-50)."; return 1; }
+  node_run setdev "$PICKED" "$v" >/dev/null && ok "$PICKED ahora puede usar $v dispositivo(s)."
+}
+u_kickall() {
+  installed || return 1
+  confirm_word CERRAR "Se cerraran las sesiones de TODOS los usuarios (tendran que volver a entrar)." || { info "Sin cambios."; return; }
+  ok "Sesiones cerradas: $(node_run kickall)"
 }
 
 u_expired() {
@@ -178,14 +216,21 @@ users_menu() {
     item 5 "BLOQUEAR/DESBLOQUEAR USUARIO"
     dash
     item 6 "DETALLES DE TODOS LOS USUARIOS" "$GY"
+    item 7 "MONITOR DE USUARIOS CONECTADOS"
     dash
-    item 7 "ELIMINAR USUARIOS VENCIDOS"
-    item 8 "ELIMINAR TODOS LOS USUARIOS" "$OR"
+    item 8 "CERRAR SESIONES DE UN USUARIO"
+    item 9 "CAMBIAR LIMITE DE DISPOSITIVOS"
+    item 10 "CERRAR TODAS LAS SESIONES" "$OR"
+    dash
+    item 11 "ELIMINAR USUARIOS VENCIDOS"
+    item 12 "ELIMINAR TODOS LOS USUARIOS" "$OR"
     back
     ask_op op
     case "$op" in
       1) u_new; pause;; 2) u_renew; pause;; 3) u_passwd; pause;; 4) u_remove; pause;; 5) u_lock; pause;;
-      6) echo; u_list; pause;; 7) u_expired; pause;; 8) u_all_remove; pause;;
+      6) echo; u_list; pause;; 7) echo; u_online; pause;;
+      8) u_kick; pause;; 9) u_setdev; pause;; 10) u_kickall; pause;;
+      11) u_expired; pause;; 12) u_all_remove; pause;;
       0) return 0;; *) echo " Opcion invalida"; sleep 1;;
     esac
   done
