@@ -1,0 +1,67 @@
+FORMA FÁCIL: usa el panel (hace todo lo de abajo por ti)
+   Sube esta carpeta al VPS y ejecuta como root:   bash panel.sh
+   Opción 1 instala todo; después, para volver al panel, escribe:   panel
+   Desde el panel agregas y eliminas usuarios, ves el estado y los registros.
+   (Los pasos de abajo son la instalación manual, por si prefieres hacerla a mano.)
+
+INSTALACIÓN EN TU VPS (Linux con Node 18 o más nuevo)
+Tu dirección será: https://tradin.conectando.top  (dominio en Cloudflare con proxy naranja)
+
+1) Subir el servidor
+   - Copia esta carpeta "servidor" al VPS, por ejemplo a /opt/servidor
+   - cd /opt/servidor && npm install
+
+2) Crear usuarios (tú decides quién entra)
+   node server.js adduser mario clave123
+   node server.js users              (lista los usuarios)
+   node server.js deluser mario      (quita el acceso al instante)
+
+3) Dejarlo encendido siempre (systemd). Crea /etc/systemd/system/alertas.service:
+
+   [Unit]
+   Description=Servidor de alertas
+   After=network.target
+   [Service]
+   WorkingDirectory=/opt/servidor
+   ExecStart=/usr/bin/node server.js
+   Environment=VAPID_SUBJECT=mailto:TU_CORREO@ejemplo.com
+   Environment=ALLOWED_ORIGIN=https://sapopipon.github.io
+   Restart=always
+   User=alertas
+   [Install]
+   WantedBy=multi-user.target
+
+   Luego:  useradd -r alertas && chown -R alertas /opt/servidor
+           systemctl enable --now alertas
+
+4) Certificado de origen de Cloudflare (gratis, dura 15 años)
+   - Cloudflare > tu dominio > SSL/TLS > Servidor de origen > Crear certificado.
+   - Guarda el certificado como /etc/caddy/origen.pem y la clave como /etc/caddy/origen.key
+   - SSL/TLS > Descripción general: pon el modo en "Completo (estricto)".
+
+5) HTTPS con Caddy (caddyserver.com/docs/install). /etc/caddy/Caddyfile:
+
+   tradin.conectando.top {
+       tls /etc/caddy/origen.pem /etc/caddy/origen.key
+       reverse_proxy 127.0.0.1:3000
+   }
+
+   Si tu VPN ya usa el puerto 443, usa el 8443 (Cloudflare también lo acepta con proxy):
+
+   tradin.conectando.top:8443 {
+       tls /etc/caddy/origen.pem /etc/caddy/origen.key
+       reverse_proxy 127.0.0.1:3000
+   }
+
+   Luego: chown caddy /etc/caddy/origen.*  &&  systemctl reload caddy
+   Abre el puerto en el firewall del VPS (443 o 8443).
+
+6) La página
+   - Abre index.html y cambia  https://TUNOMBRE.duckdns.org  por
+       https://tradin.conectando.top           (si usas el 443)
+       https://tradin.conectando.top:8443      (si usas el 8443)
+   - Sube index.html y sw.js (juntos, en la misma carpeta) a GitHub Pages.
+
+7) Notificaciones
+   - En la página: entra con tu usuario y toca "Notificaciones".
+   - iPhone: primero agrega la página a la pantalla de inicio (Safari > Compartir).
