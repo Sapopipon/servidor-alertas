@@ -7,18 +7,52 @@ APP_DIR="${APP_DIR:-/opt/servidor}"
 SRC_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CONF="$APP_DIR/panel.conf"
 CADDY_DIR="${CADDY_DIR:-/etc/caddy}"
-DOMAIN=""; PORT=""; EMAIL=""; ORIGIN=""
+DOMAIN=""; PORT=""; EMAIL=""; ORIGIN=""; APP_URL=""
 
-G=$'\e[32m'; R=$'\e[31m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'
-ok()   { echo -e "${G}✔ $*${N}"; }
-err()  { echo -e "${R}✘ $*${N}"; }
-info() { echo -e "${Y}➜ $*${N}"; }
-pause(){ echo; read -rp "Presiona Enter para volver al menú..." _; }
+# ---- aspecto: UTF-8 si la terminal lo soporta, ASCII si no
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) UTF=1;; *) UTF=0;; esac
+if [ -t 1 ] || [ -n "${PANEL_COLOR:-}" ]; then
+  RD='\033[1;31m'; WH='\033[1;37m'; GY='\033[0;37m'; OR='\033[38;5;208m'; GN='\033[1;32m'
+  YL='\033[1;33m'; BGR='\033[41;1;37m'; C_B='\033[1;36m'; C_O='\033[0m'
+else RD=''; WH=''; GY=''; OR=''; GN=''; YL=''; BGR=''; C_B=''; C_O=''; fi
+if [ "$UTF" -eq 1 ]; then TL='╔'; TR='╗'; BL='╚'; BRR='╝'; HZ='═'; VT='║'; LT='╠'; RT='╣'
+else TL='+'; TR='+'; BL='+'; BRR='+'; HZ='='; VT='|'; LT='+'; RT='+'; fi
+W=54
+calc_w(){ local c; c="$(tput cols 2>/dev/null || echo 54)"; [[ "$c" =~ ^[0-9]+$ ]] || c=54
+  [ "$c" -gt 54 ] && c=54; [ "$c" -lt 40 ] && c=40; W="$c"; }
+rep_char(){ local i out=""; for ((i = 0; i < $2; i++)); do out+="$1"; done; printf '%s' "$out"; }
+
+# ---- piezas de dibujo
+hl(){ printf '%b%s%b\n' "$RD" "$(rep_char "$HZ" "$W")" "$C_O"; }
+dash(){ printf '%b%s%b\n' "$RD" "$(rep_char "-" "$W")" "$C_O"; }
+title(){ local t="$1" pad; pad=$(( (W - ${#t}) / 2 )); [ "$pad" -lt 0 ] && pad=0
+  hl; printf '%*s%b%s%b\n' "$pad" "" "$GY" "$t" "$C_O"; hl; }
+item(){ local col="${3:-$WH}"; printf ' %b[%s]%b>%b %b%s%b\n' "$GY" "$1" "$RD" "$C_O" "$col" "$2" "$C_O"; }
+back(){ hl; printf ' %b[0]%b %b %s %b\n' "$GY" "$C_O" "$BGR" "${1:-Volver}" "$C_O"; hl; }
+tag(){ case "$1" in on) printf '%b%-5s%b' "$GN" "[ON]" "$C_O";; off) printf '%b%-5s%b' "$RD" "[OFF]" "$C_O";;
+  *) printf '%b%-5s%b' "$GY" "[--]" "$C_O";; esac; }
+boxtop(){ printf '%b%s%s%s%b\n' "$RD" "$TL" "$(rep_char "$HZ" $((W - 2)))" "$TR" "$C_O"; }
+boxbot(){ printf '%b%s%s%s%b\n' "$RD" "$BL" "$(rep_char "$HZ" $((W - 2)))" "$BRR" "$C_O"; }
+boxlbl(){ local l="$1" n; n=$(( (W - 2 - ${#l}) / 2 ))
+  printf '%b%s%s%s%s%s%b\n' "$RD" "$LT" "$(rep_char "$HZ" "$n")" "$l" "$(rep_char "$HZ" $((W - 2 - n - ${#l})))" "$RT" "$C_O"; }
+bl_c=""; bl_n=0
+kv(){ local l="$1" v="$2" cw="$3" room pad; room=$((cw - ${#l})); v="${v:0:$room}"; pad=$((cw - ${#l} - ${#v}))
+  bl_c+="${GY}${l}${WH}${v}${C_O}$(printf '%*s' "$pad" '')"; bl_n=$((bl_n + cw)); }
+brow(){ printf '%b%s%b %b%*s%b%s%b\n' "$RD" "$VT" "$C_O" "$bl_c" $((W - 3 - bl_n)) "" "$RD" "$VT" "$C_O"; bl_c=""; bl_n=0; }
+
+ok(){ printf '%b✔%b %s\n' "$GN" "$C_O" "$*"; }
+info(){ printf '%bℹ%b %s\n' "$C_B" "$C_O" "$*"; }
+warn(){ printf '%b⚠%b %s\n' "$YL" "$C_O" "$*"; }
+err(){ printf '%b✘%b %s\n' "$RD" "$C_O" "$*" >&2; }
+ask(){ local __v="$1"; IFS= read -r -p "$2" "$__v" || eval "$__v=''"; }
+ask_op(){ ask "$1" "$(printf '\n%b Ingresa una Opcion: %b' "$GY" "$C_O")"; }
+pause(){ [ -t 0 ] || return 0; echo; local _; ask _ "Presiona ENTER para continuar..."; }
+confirm_word(){ [ -n "${PANEL_YES:-}" ] && return 0; local c; ask c "$2 Escribe $1 para confirmar: "; [ "$c" = "$1" ]; }
 
 if [ "${PANEL_TEST:-}" != 1 ] && [ "$EUID" -ne 0 ]; then err "Ejecuta como root:  sudo bash panel.sh"; exit 1; fi
 
 load_conf() { [ -f "$CONF" ] && . "$CONF"; return 0; }
-save_conf() { printf 'DOMAIN=%q\nPORT=%q\nEMAIL=%q\nORIGIN=%q\n' "$DOMAIN" "$PORT" "$EMAIL" "$ORIGIN" > "$CONF"; }
+save_conf() { printf 'DOMAIN=%q\nPORT=%q\nEMAIL=%q\nORIGIN=%q\nAPP_URL=%q\n' "$DOMAIN" "$PORT" "$EMAIL" "$ORIGIN" "$APP_URL" > "$CONF"; }
 installed() { [ -f "$APP_DIR/server.js" ] && [ -d "$APP_DIR/node_modules" ] || { err "El servidor no está instalado. Usa la opción 1."; return 1; }; }
 
 node_run() {
@@ -26,36 +60,138 @@ node_run() {
   else node "$APP_DIR/server.js" "$@"; fi
 }
 
-# ---------------------------------------------------------------- usuarios
-add_user() {
-  installed || return
-  read -rp "Nombre de usuario: " u
-  [[ "$u" =~ ^[A-Za-z0-9._-]{2,32}$ ]] || { err "Usuario no válido (2 a 32 caracteres: letras, números, . _ -)"; return; }
-  read -rsp "Contraseña (mínimo 6 caracteres): " p1; echo
-  read -rsp "Repite la contraseña: " p2; echo
-  [ "$p1" = "$p2" ] || { err "Las contraseñas no coinciden"; return; }
-  [ "${#p1}" -ge 6 ] || { err "La contraseña es muy corta"; return; }
-  node_run adduser "$u" "$p1" >/dev/null && ok "Usuario '$u' guardado (si ya existía, se cambió su contraseña)"
+public_ip() {
+  local ip=""
+  [ -n "${PANEL_TEST:-}" ] && { printf '?'; return; }
+  command -v curl >/dev/null && ip="$(curl -4fsS --max-time 3 https://api.ipify.org 2>/dev/null || true)"
+  [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  printf '%s' "${ip:-?}"
+}
+os_name() { ( . /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-Linux}" ) || printf 'Linux'; }
+svc_on() { systemctl is-active --quiet "$1" 2>/dev/null; }
+
+sysinfo() {
+  local tot used fr
+  read -r tot used fr <<<"$(free -m 2>/dev/null | awk '/^Mem:/ {print $2, $3, $7}')"
+  tot="${tot:-0}"; used="${used:-0}"; fr="${fr:-0}"
+  boxtop
+  kv "S.O: " "$(os_name)" 30; kv "Fecha: " "$(date +%d-%m-%Y)" 20; brow
+  kv "IP: " "$PANEL_IP" 30;   kv "Hora: " "$(date +%T)" 20; brow
+  boxlbl "ram"
+  kv "Total: " "$(awk -v m="$tot" 'BEGIN{printf "%.2fGB", m/1024}')" 16
+  kv "En Uso: " "${used}MB" 17; kv "Libre: " "${fr}MB" 17; brow
+  boxbot
 }
 
-list_users() {
-  installed || return
-  echo -e "${B}Usuarios con acceso:${N}"; node_run users | sed 's/^/  · /'
+# ================================================================ USUARIOS (con fecha de vencimiento)
+valid_user() { [[ "${1:-}" =~ ^[A-Za-z0-9._-]{2,32}$ ]]; }
+valid_secret() { [[ "${1:-}" =~ ^[A-Za-z0-9._@#%+=-]{4,128}$ ]]; }
+
+pick_user() {
+  local names=() n i=0 sel
+  mapfile -t names < <(node_run users | grep -v '^$')
+  [ "${#names[@]}" -gt 0 ] || { warn "No hay usuarios creados."; return 1; }
+  for n in "${names[@]}"; do i=$((i + 1)); item "$i" "$n"; done
+  ask sel " Usuario (numero o nombre): "
+  if [[ "$sel" =~ ^[0-9]+$ ]] && [ "$sel" -ge 1 ] && [ "$sel" -le "${#names[@]}" ]; then PICKED="${names[$((sel - 1))]}"; else PICKED="$sel"; fi
+  printf '%s\n' "${names[@]}" | grep -qx -- "$PICKED" || { err "Ese usuario no existe."; return 1; }
 }
 
-del_user() {
-  installed || return
-  mapfile -t US < <(node_run users | grep -v '^(ninguno)$')
-  [ "${#US[@]}" -gt 0 ] || { info "No hay usuarios."; return; }
-  local i=1; for u in "${US[@]}"; do echo "  $i) $u"; i=$((i+1)); done
-  read -rp "Número del usuario a eliminar (Enter para cancelar): " n
-  if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "${#US[@]}" ]; then info "Cancelado."; return; fi
-  local u="${US[$((n-1))]}"
-  read -rp "¿Eliminar a '$u'? Perderá el acceso de inmediato (s/N): " c
-  [[ "$c" =~ ^[sS]$ ]] && node_run deluser "$u" >/dev/null && ok "Acceso de '$u' eliminado" || info "Cancelado."
+u_new() {
+  installed || return 1; load_conf
+  local name secret days exp
+  ask name " Nombre de usuario (2-32: letras, numeros . _ -): "
+  valid_user "$name" || { err "Nombre invalido."; return 1; }
+  ask secret " Clave (4-128: letras, numeros . _ @ # % + = -): "
+  valid_secret "$secret" || { err "Clave invalida."; return 1; }
+  ask days " Dias de duracion [30]: "; days="${days:-30}"
+  [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 3650 ] || { err "Dias invalidos (1-3650)."; return 1; }
+  exp="$(node_run adduser "$name" "$secret" "$days" 2>&1)" || { err "No se pudo crear: $exp"; return 1; }
+  echo; hl
+  printf ' %bUsuario :%b %s\n %bClave   :%b %s\n %bVence   :%b %s (%s dias)\n %bApp     :%b %s\n' \
+    "$GY" "$WH" "$name" "$GY" "$WH" "$secret" "$GY" "$WH" "$exp" "$days" "$GY" "$WH" "${APP_URL:-?}"
+  printf '%b' "$C_O"; hl; ok "Usuario creado."
+  info "La clave se guarda cifrada: anótala ahora, el panel ya no podrá mostrarla."
 }
 
-# ---------------------------------------------------------------- instalación
+u_renew() {
+  installed || return 1; pick_user || return 1
+  local days new
+  ask days " Dias a sumar [30]: "; days="${days:-30}"
+  [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 3650 ] || { err "Dias invalidos (1-3650)."; return 1; }
+  new="$(node_run renew "$PICKED" "$days" 2>&1)" || { err "No se pudo renovar: $new"; return 1; }
+  ok "$PICKED renovado: vence el $new."
+}
+
+u_passwd() {
+  installed || return 1; pick_user || return 1
+  local secret r
+  ask secret " Nueva clave: "
+  valid_secret "$secret" || { err "Clave invalida."; return 1; }
+  r="$(node_run passwd "$PICKED" "$secret" 2>&1)" || { err "No se pudo cambiar: $r"; return 1; }
+  ok "Clave de $PICKED cambiada. Las sesiones abiertas siguen hasta que venzan o cierre sesión."
+}
+
+u_remove() {
+  installed || return 1; pick_user || return 1
+  local a; ask a " Eliminar '$PICKED'? [s/N]: "
+  case "$a" in s|S|y|Y) node_run deluser "$PICKED" >/dev/null && ok "Usuario eliminado. Pierde el acceso de inmediato." || err "No se pudo eliminar.";; *) info "Sin cambios.";; esac
+}
+
+u_lock() {
+  installed || return 1; pick_user || return 1
+  local r; r="$(node_run lock "$PICKED" 2>&1)" && ok "$PICKED $r." || err "$r"
+}
+
+u_list() {
+  installed || return 1
+  local u e left st col n=0
+  while IFS='|' read -r u e left st; do
+    [ -n "$u" ] || continue; n=$((n + 1))
+    case "$st" in VENCIDO) col="$RD";; BLOQUEADO) col="$YL";; *) col="$GN";; esac
+    if [ "$left" -ge 9999 ]; then left="--"; else left="${left}d"; fi
+    printf ' %b%-16s%b %-10s %b%5s%b  %b%s%b\n' "$WH" "$u" "$GY" "$e" "$WH" "$left" "$C_O" "$col" "$st" "$C_O"
+  done < <(node_run list)
+  [ "$n" -gt 0 ] || warn "No hay usuarios creados."
+}
+
+u_expired() {
+  installed || return 1
+  local n; n="$(node_run expired)"; ok "Usuarios vencidos eliminados: $n"
+}
+u_all_remove() {
+  installed || return 1
+  confirm_word BORRAR "Se eliminaran TODOS los usuarios." || { info "Sin cambios."; return; }
+  ok "Usuarios eliminados: $(node_run delall)"
+}
+
+users_menu() {
+  installed || { pause; return; }
+  local op
+  while true; do
+    clear 2>/dev/null || true; calc_w
+    title "ADMINISTRACION DE USUARIOS"
+    item 1 "NUEVO USUARIO"
+    item 2 "RENOVAR USUARIO"
+    item 3 "CAMBIAR CLAVE DE USUARIO"
+    item 4 "REMOVER USUARIO" "$OR"
+    item 5 "BLOQUEAR/DESBLOQUEAR USUARIO"
+    dash
+    item 6 "DETALLES DE TODOS LOS USUARIOS" "$GY"
+    dash
+    item 7 "ELIMINAR USUARIOS VENCIDOS"
+    item 8 "ELIMINAR TODOS LOS USUARIOS" "$OR"
+    back
+    ask_op op
+    case "$op" in
+      1) u_new; pause;; 2) u_renew; pause;; 3) u_passwd; pause;; 4) u_remove; pause;; 5) u_lock; pause;;
+      6) echo; u_list; pause;; 7) u_expired; pause;; 8) u_all_remove; pause;;
+      0) return 0;; *) echo " Opcion invalida"; sleep 1;;
+    esac
+  done
+}
+
+# ================================================================ INSTALACIÓN
 install_node() {
   local v; v="$(node -v 2>/dev/null | sed 's/^v//;s/\..*//')"
   if [ -n "$v" ] && [ "$v" -ge 18 ]; then ok "Node.js $(node -v) ya instalado"; return 0; fi
@@ -74,9 +210,9 @@ install_caddy() {
 paste_cert() {
   mkdir -p "$CADDY_DIR"
   local P="$CADDY_DIR/origen.pem" K="$CADDY_DIR/origen.key"
-  echo -e "Pega el ${B}CERTIFICADO DE ORIGEN${N} (empieza con -----BEGIN CERTIFICATE-----)"
+  echo -e "Pega el ${WH}CERTIFICADO DE ORIGEN${C_O} (empieza con -----BEGIN CERTIFICATE-----)"
   echo "y al terminar presiona Ctrl+D:"; cat > "$P.new"
-  echo; echo -e "Pega la ${B}CLAVE PRIVADA${N} (empieza con -----BEGIN PRIVATE KEY-----)"
+  echo; echo -e "Pega la ${WH}CLAVE PRIVADA${C_O} (empieza con -----BEGIN PRIVATE KEY-----)"
   echo "y al terminar presiona Ctrl+D:"; cat > "$K.new"
   if openssl x509 -in "$P.new" -noout 2>/dev/null && openssl pkey -in "$K.new" -noout 2>/dev/null; then
     local a b
@@ -92,9 +228,9 @@ paste_cert() {
 
 ensure_cert() {
   if [ -f "$CADDY_DIR/origen.pem" ] && [ -f "$CADDY_DIR/origen.key" ]; then
-    read -rp "Ya hay un certificado. ¿Reemplazarlo? (s/N): " c; [[ "$c" =~ ^[sS]$ ]] || return 0
+    local c; ask c "Ya hay un certificado. ¿Reemplazarlo? (s/N): "; [[ "$c" =~ ^[sS]$ ]] || return 0
   fi
-  until paste_cert; do read -rp "¿Intentar de nuevo? (S/n): " c; [[ "$c" =~ ^[nN]$ ]] && return 1; done
+  until paste_cert; do local c; ask c "¿Intentar de nuevo? (S/n): "; [[ "$c" =~ ^[nN]$ ]] && return 1; done
 }
 
 write_service() {
@@ -135,7 +271,7 @@ test_api() {
   sleep 2
   local out; out="$(curl -sk --max-time 8 --resolve "$DOMAIN:$PORT:127.0.0.1" "https://$DOMAIN:$PORT/api/me" 2>&1)"
   if echo "$out" | grep -q '"error":"auth"'; then ok "Servidor y HTTPS funcionando en https://$DOMAIN:$PORT"
-  else err "No respondió como se esperaba: ${out:-sin respuesta}"; info "Mira la opción 7 (registros)."; fi
+  else err "No respondió como se esperaba: ${out:-sin respuesta}"; info "Mira la opción de registros."; fi
 }
 
 install_all() {
@@ -144,13 +280,15 @@ install_all() {
   apt-get update -y && apt-get install -y curl openssl ca-certificates gnupg debian-keyring debian-archive-keyring apt-transport-https || { err "Falló apt"; return; }
   install_node || return
 
-  read -rp "Dominio [${DOMAIN:-tradin.conectando.top}]: " d; DOMAIN="${d:-${DOMAIN:-tradin.conectando.top}}"
-  read -rp "Puerto HTTPS [${PORT:-8443}]: " d; PORT="${d:-${PORT:-8443}}"
+  local d c
+  ask d "Dominio [${DOMAIN:-tradin.conectando.top}]: "; DOMAIN="${d:-${DOMAIN:-tradin.conectando.top}}"
+  ask d "Puerto HTTPS [${PORT:-8443}]: "; PORT="${d:-${PORT:-8443}}"
   if ss -tlnp 2>/dev/null | grep -E ":$PORT\b" | grep -qv caddy; then
-    err "El puerto $PORT ya lo usa otro programa."; read -rp "¿Continuar de todos modos? (s/N): " c; [[ "$c" =~ ^[sS]$ ]] || return
+    err "El puerto $PORT ya lo usa otro programa."; ask c "¿Continuar de todos modos? (s/N): "; [[ "$c" =~ ^[sS]$ ]] || return
   fi
-  while :; do read -rp "Tu correo (para las notificaciones) [${EMAIL:-}]: " d; EMAIL="${d:-${EMAIL:-}}"; [[ "$EMAIL" == *@*.* ]] && break; err "Correo no válido"; done
-  read -rp "Página que usará el servidor [${ORIGIN:-https://sapopipon.github.io}]: " d; ORIGIN="${d:-${ORIGIN:-https://sapopipon.github.io}}"
+  while :; do ask d "Tu correo (para las notificaciones) [${EMAIL:-}]: "; EMAIL="${d:-${EMAIL:-}}"; [[ "$EMAIL" == *@*.* ]] && break; err "Correo no válido"; done
+  ask d "Dirección de tu app en GitHub Pages [${APP_URL:-https://sapopipon.github.io/Trading/}]: "; APP_URL="${d:-${APP_URL:-https://sapopipon.github.io/Trading/}}"
+  ORIGIN="$(printf '%s' "$APP_URL" | awk -F/ '{print $1"//"$3}')"
 
   mkdir -p "$APP_DIR"
   [ -f "$SRC_DIR/server.js" ] || [ -f "$APP_DIR/server.js" ] || { err "No encuentro server.js junto a panel.sh"; return; }
@@ -173,17 +311,19 @@ install_all() {
   systemctl daemon-reload; systemctl enable --now alertas >/dev/null 2>&1; systemctl restart alertas
   systemctl enable caddy >/dev/null 2>&1; systemctl restart caddy
   test_api
-  echo; read -rp "¿Crear ahora el primer usuario? (S/n): " c; [[ "$c" =~ ^[nN]$ ]] || add_user
+  echo; ask c "¿Crear ahora el primer usuario? (S/n): "; [[ "$c" =~ ^[nN]$ ]] || u_new
   echo; ok "Listo. Para volver a este panel escribe:  panel"
-  info "Recuerda tener sin proxy ningún otro programa en el puerto $PORT, y la página con la dirección https://$DOMAIN:$PORT"
 }
 
-# ---------------------------------------------------------------- mantenimiento
+# ================================================================ MANTENIMIENTO
 status() {
   load_conf
-  echo -e "Servidor de alertas: $(systemctl is-active alertas 2>/dev/null)   ·   Caddy: $(systemctl is-active caddy 2>/dev/null)"
-  [ -n "$DOMAIN" ] && test_api
-  installed >/dev/null 2>&1 && echo "Usuarios: $(node_run users | grep -vc '^(ninguno)$')"
+  echo
+  printf ' %b%-22s%b ' "$WH" "Servidor de alertas" "$C_O"; if svc_on alertas; then tag on; else tag off; fi; echo
+  printf ' %b%-22s%b ' "$WH" "Caddy (HTTPS)" "$C_O"; if svc_on caddy; then tag on; else tag off; fi; echo
+  [ -n "$DOMAIN" ] && { echo; test_api; }
+  installed >/dev/null 2>&1 && printf '\n %bUsuarios:%b %s\n' "$GY" "$WH" "$(node_run users | grep -vc '^$')"
+  printf '%b' "$C_O"
 }
 restart_all() { systemctl restart alertas caddy && ok "Servicios reiniciados"; }
 show_logs()   { journalctl -u alertas -n 60 --no-pager; }
@@ -197,45 +337,49 @@ update_server() {
 }
 
 uninstall() {
-  read -rp "¿Desinstalar el servidor de alertas? (s/N): " c; [[ "$c" =~ ^[sS]$ ]] || return
+  confirm_word DESINSTALAR "Se quitará el servidor de alertas." || { info "Sin cambios."; return; }
   systemctl disable --now alertas 2>/dev/null; rm -f /etc/systemd/system/alertas.service; systemctl daemon-reload
-  read -rp "¿Borrar también usuarios y alertas guardadas? (s/N): " c
+  local c; ask c "¿Borrar también usuarios y alertas guardadas? (s/N): "
   if [[ "$c" =~ ^[sS]$ ]]; then rm -rf "$APP_DIR"; rm -f /usr/local/bin/panel; ok "Todo borrado"; else ok "Servicio quitado; tus datos siguen en $APP_DIR/data"; fi
   info "Caddy se dejó instalado. Quita el bloque de $DOMAIN en $CADDY_DIR/Caddyfile si ya no lo necesitas."
 }
 
-# ---------------------------------------------------------------- menú
+# ================================================================ MENÚ PRINCIPAL
+PANEL_IP="$(public_ip)"
 while true; do
-  clear; load_conf
-  echo -e "${B}══════ Panel · Servidor de alertas ══════${N}"
-  if [ -f "$APP_DIR/server.js" ]; then echo -e "Estado: servidor $(systemctl is-active alertas 2>/dev/null) · ${DOMAIN:-sin dominio}:${PORT:-}"; else echo "Estado: no instalado"; fi
-  cat <<'MENU'
-
-  1) Instalar / reinstalar todo
-  2) Agregar usuario (o cambiar su contraseña)
-  3) Eliminar usuario
-  4) Ver usuarios
-  5) Estado del servidor
-  6) Reiniciar servicios
-  7) Ver registros
-  8) Cambiar certificado de Cloudflare
-  9) Actualizar servidor desde esta carpeta
- 10) Desinstalar
-  0) Salir
-MENU
-  echo; read -rp "Opción: " o; echo
+  clear 2>/dev/null || true; calc_w; load_conf
+  title "PANEL DE ALERTAS · TRADING"
+  sysinfo
+  echo
+  if [ -f "$APP_DIR/server.js" ]; then
+    printf ' %b%-22s%b ' "$WH" "Servidor de alertas" "$C_O"; if svc_on alertas; then tag on; else tag off; fi; printf ' %b%s:%s%b\n' "$GY" "${DOMAIN:-}" "${PORT:-}" "$C_O"
+    printf ' %b%-22s%b ' "$WH" "Caddy (HTTPS)" "$C_O"; if svc_on caddy; then tag on; else tag off; fi; echo
+  else
+    printf ' %bEstado: no instalado%b\n' "$GY" "$C_O"
+  fi
+  hl
+  item 1 "INSTALAR / REINSTALAR TODO"
+  item 2 "ADMINISTRACION DE USUARIOS"
+  dash
+  item 3 "ESTADO DEL SERVIDOR"
+  item 4 "REINICIAR SERVICIOS"
+  item 5 "VER REGISTROS"
+  dash
+  item 6 "CAMBIAR CERTIFICADO DE CLOUDFLARE"
+  item 7 "ACTUALIZAR SERVIDOR DESDE ESTA CARPETA"
+  item 8 "DESINSTALAR" "$OR"
+  back "Salir"
+  ask_op o
   case "$o" in
     1) install_all; pause;;
-    2) add_user; pause;;
-    3) del_user; pause;;
-    4) list_users; pause;;
-    5) status; pause;;
-    6) restart_all; pause;;
-    7) show_logs; pause;;
-    8) change_cert; pause;;
-    9) update_server; pause;;
-    10) uninstall; pause;;
+    2) users_menu;;
+    3) status; pause;;
+    4) restart_all; pause;;
+    5) show_logs; pause;;
+    6) change_cert; pause;;
+    7) update_server; pause;;
+    8) uninstall; pause;;
     0) exit 0;;
-    *) ;;
+    *) echo " Opcion invalida"; sleep 1;;
   esac
 done

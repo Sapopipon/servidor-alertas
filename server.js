@@ -15,18 +15,50 @@ const wr = (n, v) => { const t = F(n) + '.tmp'; fs.writeFileSync(t, JSON.stringi
 const hash = (p, salt) => crypto.scryptSync(p, salt, 32).toString('hex');
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
+// ---- Fechas (vencimiento de usuarios)
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = () => ymd(new Date());
+const addDays = (s, n) => { const d = new Date(s + 'T12:00:00'); d.setDate(d.getDate() + n); return ymd(d); };
+const daysLeft = e => Math.round((new Date(e + 'T12:00:00') - new Date(today() + 'T12:00:00')) / 864e5);
+const isActive = r => !!r && !r.locked && (!r.exp || r.exp >= today());
+const statusOf = r => r.locked ? 'BLOQUEADO' : (r.exp && r.exp < today()) ? 'VENCIDO' : 'ACTIVO';
+
 // ---- Administración de usuarios por línea de comandos (con el servidor encendido o apagado)
-const [, , cmd, a1, a2] = process.argv;
+const [, , cmd, a1, a2, a3] = process.argv;
 if (cmd) {
   const us = rd('users.json', {});
+  const dias = n => { const d = parseInt(n, 10); return d >= 1 && d <= 3650 ? d : 30; };
+  const die = m => { console.error(m); process.exit(1); };
   if (cmd === 'adduser' && a1 && a2) {
+    if (has(us, a1)) die('ya existe');
     const salt = crypto.randomBytes(16).toString('hex');
-    us[a1] = { salt, hash: hash(a2, salt) }; wr('users.json', us); console.log('Usuario guardado:', a1);
+    us[a1] = { salt, hash: hash(a2, salt), exp: addDays(today(), dias(a3)), locked: false };
+    wr('users.json', us); console.log(us[a1].exp);
+  } else if (cmd === 'passwd' && a1 && a2) {
+    if (!has(us, a1)) die('no existe');
+    const salt = crypto.randomBytes(16).toString('hex');
+    us[a1].salt = salt; us[a1].hash = hash(a2, salt); wr('users.json', us); console.log('ok');
+  } else if (cmd === 'renew' && a1) {
+    if (!has(us, a1)) die('no existe');
+    const base = us[a1].exp && us[a1].exp > today() ? us[a1].exp : today();
+    us[a1].exp = addDays(base, dias(a2)); wr('users.json', us); console.log(us[a1].exp);
+  } else if (cmd === 'lock' && a1) {
+    if (!has(us, a1)) die('no existe');
+    us[a1].locked = !us[a1].locked; wr('users.json', us); console.log(us[a1].locked ? 'BLOQUEADO' : 'DESBLOQUEADO');
   } else if (cmd === 'deluser' && a1) {
-    delete us[a1]; wr('users.json', us); console.log('Acceso eliminado:', a1);
+    if (!has(us, a1)) die('no existe');
+    delete us[a1]; wr('users.json', us); console.log('ok');
+  } else if (cmd === 'expired') {
+    let n = 0; for (const k of Object.keys(us)) if (us[k].exp && us[k].exp < today()) { delete us[k]; n++; }
+    wr('users.json', us); console.log(n);
+  } else if (cmd === 'delall') {
+    const n = Object.keys(us).length; wr('users.json', {}); console.log(n);
   } else if (cmd === 'users') {
-    console.log(Object.keys(us).join('\n') || '(ninguno)');
-  } else console.log('Uso: node server.js adduser <usuario> <clave> | deluser <usuario> | users');
+    console.log(Object.keys(us).join('\n'));
+  } else if (cmd === 'list') {
+    for (const k of Object.keys(us)) { const r = us[k]; console.log([k, r.exp || 'sin-limite', r.exp ? daysLeft(r.exp) : 9999, statusOf(r)].join('|')); }
+  } else die('Uso: node server.js adduser <usuario> <clave> [dias] | passwd | renew <usuario> [dias] | lock | deluser | expired | delall | users | list');
   process.exit(0);
 }
 
@@ -55,7 +87,7 @@ function who(req) {
   if (!b || !sg) return null;
   const good = sign(b);
   if (sg.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sg), Buffer.from(good))) return null;
-  try { const p = JSON.parse(Buffer.from(b, 'base64url')); return p.exp > Date.now() && has(users(), p.u) ? p.u : null; }
+  try { const p = JSON.parse(Buffer.from(b, 'base64url')); return p.exp > Date.now() && has(users(), p.u) && isActive(users()[p.u]) ? p.u : null; }
   catch (e) { return null; }
 }
 
@@ -78,6 +110,7 @@ async function tick() {
     const us = users(); let changed = false;
     for (const u of Object.keys(st)) {
       if (!has(us, u)) { delete st[u]; changed = true; continue; }
+      if (!isActive(us[u])) continue;
       const s = st[u], keep = [];
       for (const a of s.alerts) {
         const p = px[a.s];
@@ -125,6 +158,7 @@ http.createServer(async (req, res) => {
       const us = users(), name = String(body.user || ''), r = has(us, name) ? us[name] : null;
       const ok = r && crypto.timingSafeEqual(Buffer.from(hash(String(body.pass || ''), r.salt)), Buffer.from(r.hash));
       if (!ok) { f.n++; fails.set(ip, f); return send(401, { error: 'credenciales' }); }
+      if (!isActive(r)) return send(403, { error: r.locked ? 'bloqueado' : 'vencido' });
       return send(200, { token: mk(name) });
     }
 
@@ -132,7 +166,7 @@ http.createServer(async (req, res) => {
     if (!u) return send(401, { error: 'auth' });
     const s = U(u);
 
-    if (p === '/api/me') return send(200, { user: u, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, data: s.data });
+    if (p === '/api/me') { const ru = users()[u]; return send(200, { user: u, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, data: s.data }); }
 
     if (p === '/api/alerts' && req.method === 'POST') {
       const a = { id: crypto.randomUUID(), s: String(body.s), p: +body.p, dir: body.dir > 0 ? 1 : -1 };

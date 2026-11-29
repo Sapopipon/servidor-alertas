@@ -12,9 +12,11 @@ Tu dirección será: https://tradin.conectando.top  (dominio en Cloudflare con p
    - cd /opt/servidor && npm install
 
 2) Crear usuarios (tú decides quién entra)
-   node server.js adduser mario clave123
-   node server.js users              (lista los usuarios)
-   node server.js deluser mario      (quita el acceso al instante)
+   node server.js adduser mario clave123 30    (30 = días de duración)
+   node server.js renew mario 30               (suma días)
+   node server.js lock mario                   (bloquea / desbloquea)
+   node server.js list                         (usuario|vence|días|estado)
+   node server.js deluser mario                (quita el acceso al instante)
 
 3) Dejarlo encendido siempre (systemd). Crea /etc/systemd/system/alertas.service:
 
