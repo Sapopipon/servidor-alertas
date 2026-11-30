@@ -100,7 +100,7 @@ function users() {
 }
 let st = rd('state.json', {});
 const save = () => wr('state.json', st);
-const U = u => st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] });
+const U = u => { const s = st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] }); if (!s.eng) s.eng = { on: false, tfs: ['15m'] }; return s; };
 
 // ---- Sesiones por dispositivo (las guarda solo el servidor en sessions.json)
 let sess = rd('sessions.json', {}), sessDirty = false;
@@ -183,6 +183,49 @@ async function tick() {
 }
 setInterval(tick, 5000);
 
+// ---- Velas envolventes: se revisa cuando cierra cada vela (solo las temporalidades que algún usuario pidió)
+const TF_MS = { '1m': 60e3, '5m': 300e3, '15m': 900e3, '1h': 3600e3, '4h': 14400e3, '1d': 86400e3 };
+const engDone = {};            // 'BTCUSDT|15m' -> apertura de la última vela cerrada que ya se revisó
+function engulf(k, i) {        // k: velas {o, c}; devuelve 'up' | 'down' | null (misma regla que la página)
+  if (i < 12) return null;
+  const bd = x => Math.abs(x.c - x.o), c = k[i], p = k[i - 1], bc = bd(c), bp = bd(p);
+  if (!bc || !bp) return null;
+  let avg = 0; for (let j = i - 10; j < i; j++) avg += bd(k[j]); avg /= 10;
+  if (bc < avg) return null;
+  const tol = bp * 0.1;
+  if (p.c < p.o && c.c > c.o && c.o <= p.c + tol && c.c >= p.o && k[i - 2].c < k[i - 5].c) return 'up';
+  if (p.c > p.o && c.c < c.o && c.o >= p.c - tol && c.c <= p.o && k[i - 2].c > k[i - 5].c) return 'down';
+  return null;
+}
+async function engCheck() {
+  try {
+    const us = users(), want = {};                       // temporalidad -> usuarios que la pidieron
+    for (const u of Object.keys(st)) {
+      const e = st[u].eng; if (!e || !e.on || !has(us, u) || !isActive(us[u])) continue;
+      for (const tf of e.tfs) if (has(TF_MS, tf)) (want[tf] = want[tf] || []).push(u);
+    }
+    for (const tf of Object.keys(want)) {
+      const ms = TF_MS[tf], lastOpen = Math.floor((Date.now() - 3000) / ms) * ms - ms;   // última vela ya cerrada (3 s de margen)
+      for (const sy of SYMS) {
+        const key = sy + '|' + tf;
+        if (engDone[key] === lastOpen) continue;
+        const prev = engDone[key]; engDone[key] = lastOpen;
+        if (prev === undefined) continue;                // la primera vez solo se anota: no se avisa de una vela vieja
+        const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sy}&interval=${tf}&limit=20`);
+        if (!r.ok) { engDone[key] = prev; continue; }    // se reintenta en 10 s
+        const rows = (await r.json()).map(x => ({ t: x[0], o: +x[1], c: +x[4] }));
+        const i = rows.findIndex(x => x.t === lastOpen);
+        const dir = i > 0 ? engulf(rows, i) : null;
+        if (!dir) continue;
+        const c = rows[i], body = (c.c / c.o - 1) * 100;
+        const title = `${dir === 'up' ? '▲ Envolvente alcista' : '▼ Envolvente bajista'} · ${sy.replace('USDT', '')} ${tf}`;
+        for (const u of want[tf]) notify(u, { title, body: `Cierre ${fmt(c.c)} · cuerpo ${body >= 0 ? '+' : ''}${body.toFixed(2)}%` });
+      }
+    }
+  } catch (e) { console.error('eng', e.message); }
+}
+setInterval(engCheck, 10000);
+
 // ---- API
 const fails = new Map();
 http.createServer(async (req, res) => {
@@ -219,7 +262,7 @@ http.createServer(async (req, res) => {
     const s = U(u);
 
     if (p === '/api/logout' && req.method === 'POST') { delete sess[req._sid]; saveSess(); return send(200, { ok: 1 }); }
-    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, data: s.data }); }
+    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, data: s.data }); }
 
     if (p === '/api/alerts' && req.method === 'POST') {
       const a = { id: crypto.randomUUID(), s: String(body.s), p: +body.p, dir: body.dir > 0 ? 1 : -1 };
@@ -229,12 +272,16 @@ http.createServer(async (req, res) => {
     if (p.startsWith('/api/alerts/') && req.method === 'DELETE') {
       const id = p.slice(12); s.alerts = s.alerts.filter(x => x.id !== id); save(); return send(200, { ok: 1 });
     }
+    if (p === '/api/eng' && req.method === 'PUT') {
+      const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => has(TF_MS, t)).slice(0, 6);
+      s.eng = { on: !!body.on, tfs: tfs.length ? [...new Set(tfs)] : ['15m'] }; save(); return send(200, { ok: 1 });
+    }
     if (p === '/api/move' && req.method === 'PUT') {
       s.move.on = !!body.on; s.move.pct = Math.min(50, Math.max(0.05, +body.pct || 0.5)); s.move.ref = {}; save(); return send(200, { ok: 1 });
     }
-    if (p === '/api/data/drawings' && req.method === 'PUT') {
+    if ((p === '/api/data/drawings' || p === '/api/data/sim') && req.method === 'PUT') {
       if (JSON.stringify(body.v || {}).length > 2e5) return send(413, {});
-      s.data.drawings = body.v || {}; save(); return send(200, { ok: 1 });
+      s.data[p.slice(10)] = body.v || {}; save(); return send(200, { ok: 1 });
     }
     if (p === '/api/push' && req.method === 'POST') {
       if (!body.endpoint || !String(body.endpoint).startsWith('https://') || !body.keys) return send(400, {});
