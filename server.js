@@ -219,6 +219,7 @@ async function engCheck() {
         if (!dir) continue;
         const c = rows[i], body = (c.c / c.o - 1) * 100;
         const title = `${dir === 'up' ? '▲ Envolvente alcista' : '▼ Envolvente bajista'} · ${sy.replace('USDT', '')} ${tf}`;
+        console.log(`envolvente ${dir} ${sy} ${tf} -> ${want[tf].join(',')}`);
         for (const u of want[tf]) notify(u, { title, body: `Cierre ${fmt(c.c)} · cuerpo ${body >= 0 ? '+' : ''}${body.toFixed(2)}%` });
       }
     }

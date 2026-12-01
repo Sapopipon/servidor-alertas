@@ -337,7 +337,7 @@ install_all() {
 
   mkdir -p "$APP_DIR"
   [ -f "$SRC_DIR/server.js" ] || [ -f "$APP_DIR/server.js" ] || { err "No encuentro server.js junto a panel.sh"; return; }
-  if [ "$SRC_DIR" != "$APP_DIR" ]; then cp "$SRC_DIR/server.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; fi
+  if [ "$SRC_DIR" != "$APP_DIR" ]; then cp "$SRC_DIR/server.js" "$SRC_DIR/engtest.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; fi
   chmod +x "$APP_DIR/panel.sh"; ln -sf "$APP_DIR/panel.sh" /usr/local/bin/panel
   id alertas >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d "$APP_DIR" alertas
   mkdir -p "$APP_DIR/data"; chown -R alertas "$APP_DIR"
@@ -370,6 +370,14 @@ status() {
   installed >/dev/null 2>&1 && printf '\n %bUsuarios:%b %s\n' "$GY" "$WH" "$(node_run users | grep -vc '^$')"
   printf '%b' "$C_O"
 }
+eng_test() {
+  installed || return 1
+  [ -f "$APP_DIR/engtest.js" ] || { err "Falta engtest.js: sube el archivo a GitHub y usa la opción 7 (actualizar)."; return 1; }
+  local tf; ask tf " Temporalidad a revisar [15m] (1m, 5m, 15m, 1h, 4h, 1d): "; tf="${tf:-15m}"
+  [[ "$tf" =~ ^(1m|5m|15m|1h|4h|1d)$ ]] || { err "Temporalidad invalida."; return 1; }
+  if [ "$EUID" -eq 0 ] && id alertas >/dev/null 2>&1; then runuser -u alertas -- node "$APP_DIR/engtest.js" "$tf"
+  else node "$APP_DIR/engtest.js" "$tf"; fi
+}
 restart_all() { systemctl restart alertas caddy && ok "Servicios reiniciados"; }
 show_logs()   { journalctl -u alertas -n 60 --no-pager; }
 change_cert() { load_conf; paste_cert && systemctl reload caddy 2>/dev/null && ok "Certificado actualizado"; }
@@ -377,7 +385,7 @@ change_cert() { load_conf; paste_cert && systemctl reload caddy 2>/dev/null && o
 update_server() {
   if [ "$SRC_DIR" = "$APP_DIR" ]; then err "Sube los archivos nuevos a otra carpeta y ejecuta bash panel.sh desde allí."; return; fi
   [ -f "$SRC_DIR/server.js" ] || { err "No hay server.js en $SRC_DIR"; return; }
-  cp "$SRC_DIR/server.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; chown -R alertas "$APP_DIR"
+  cp "$SRC_DIR/server.js" "$SRC_DIR/engtest.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; chown -R alertas "$APP_DIR"
   (cd "$APP_DIR" && runuser -u alertas -- npm install --omit=dev --no-audit --no-fund) && systemctl restart alertas && ok "Servidor actualizado"
 }
 
@@ -413,6 +421,8 @@ while true; do
   item 6 "CAMBIAR CERTIFICADO DE CLOUDFLARE"
   item 7 "ACTUALIZAR SERVIDOR DESDE ESTA CARPETA"
   item 8 "DESINSTALAR" "$OR"
+  dash
+  item 9 "PROBAR VELAS ENVOLVENTES (diagnostico)"
   back "Salir"
   ask_op o
   case "$o" in
@@ -424,6 +434,7 @@ while true; do
     6) change_cert; pause;;
     7) update_server; pause;;
     8) uninstall; pause;;
+    9) eng_test; pause;;
     0) exit 0;;
     *) echo " Opcion invalida"; sleep 1;;
   esac
