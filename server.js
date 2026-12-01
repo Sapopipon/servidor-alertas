@@ -6,7 +6,7 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const ORIGIN = process.env.ALLOWED_ORIGIN || 'https://sapopipon.github.io';
 const DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT').split(',');
+const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT').split(',');
 fs.mkdirSync(DIR, { recursive: true });
 
 const F = n => path.join(DIR, n);
