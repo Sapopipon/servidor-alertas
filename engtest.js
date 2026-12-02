@@ -4,7 +4,8 @@
 const fs = require('fs'), path = require('path');
 const Ind = require('./indicators.js');
 const DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT').split(',');
+const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT,XAUUSDT').split(',');
+const FUT = new Set(['XAUUSDT', 'XAGUSDT']);
 const tf = process.argv[2] || '15m';
 const MIN = { '7m': 7, '11m': 11 };   // se arman juntando velas de 1 minuto
 
@@ -27,7 +28,7 @@ const when = t => new Date(t).toLocaleString('es-PY', { day: '2-digit', month: '
   let total = 0;
   for (const sy of SYMS) {
     try {
-      const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sy}&interval=${MIN[tf] ? '1m' : tf}&limit=${MIN[tf] ? 1000 : 500}`);
+      const r = await fetch(`${FUT.has(sy) ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'}/klines?symbol=${sy}&interval=${MIN[tf] ? '1m' : tf}&limit=${MIN[tf] ? 1000 : 500}`);
       if (!r.ok) { console.log(`  ${sy.padEnd(9)} error ${r.status}`); continue; }
       let rows = (await r.json()).map(x => ({ t: x[0], o: +x[1], c: +x[4] }));
       if (MIN[tf]) {

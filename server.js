@@ -7,7 +7,8 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const ORIGIN = process.env.ALLOWED_ORIGIN || 'https://sapopipon.github.io';
 const DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT').split(',');
+const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT,XAUUSDT').split(',');
+const FUT = new Set((process.env.FUT_SYMBOLS || 'XAUUSDT,XAGUSDT').split(','));   // contratos de Binance Futures (oro, plata): otro servidor de datos
 fs.mkdirSync(DIR, { recursive: true });
 
 const F = n => path.join(DIR, n);
@@ -153,9 +154,11 @@ async function notify(u, payload) {
 // ---- Vigilante de precios (cada 5 segundos)
 async function tick() {
   try {
-    const r = await fetch('https://data-api.binance.vision/api/v3/ticker/price?symbols=' + encodeURIComponent(JSON.stringify(SYMS)));
-    if (!r.ok) return;
-    const px = {}; (await r.json()).forEach(t => px[t.symbol] = +t.price);
+    const px = {}, spot = SYMS.filter(x => !FUT.has(x)), fut = SYMS.filter(x => FUT.has(x));
+    const r = await fetch('https://data-api.binance.vision/api/v3/ticker/price?symbols=' + encodeURIComponent(JSON.stringify(spot)));
+    if (r.ok) (await r.json()).forEach(t => px[t.symbol] = +t.price);
+    await Promise.all(fut.map(async x => { try { const q = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=' + x); if (q.ok) px[x] = +(await q.json()).price; } catch (e) {} }));
+    if (!Object.keys(px).length) return;
     const us = users(); let changed = false;
     for (const u of Object.keys(st)) {
       if (!has(us, u)) { delete st[u]; changed = true; continue; }
@@ -238,7 +241,7 @@ async function getBars(sy, tf, need) {      // need = cuántas velas (de la temp
   const ms = tfMs(tf), total = Math.min(4000, need * k + k + 2);
   let rows = [], end = null;
   while (rows.length < total) {
-    const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sy}&interval=${bs}&limit=${Math.min(1000, total - rows.length)}${end ? '&endTime=' + end : ''}`);
+    const r = await fetch(`${FUT.has(sy) ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'}/klines?symbol=${sy}&interval=${bs}&limit=${Math.min(1000, total - rows.length)}${end ? '&endTime=' + end : ''}`);
     if (!r.ok) { if (!rows.length) return null; break; }
     const kl = await r.json(); if (!kl.length) break;
     rows = kl.map(x => ({ t: x[0], o: +x[1], h: +x[2], l: +x[3], c: +x[4], v: +x[5] })).concat(rows); end = kl[0][0] - 1;
