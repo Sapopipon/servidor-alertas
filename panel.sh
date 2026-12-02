@@ -373,8 +373,8 @@ status() {
 eng_test() {
   installed || return 1
   [ -f "$APP_DIR/engtest.js" ] || { err "Falta engtest.js: sube el archivo a GitHub y usa la opción 7 (actualizar)."; return 1; }
-  local tf; ask tf " Temporalidad a revisar [15m] (1m, 5m, 15m, 1h, 4h, 1d): "; tf="${tf:-15m}"
-  [[ "$tf" =~ ^(1m|5m|15m|1h|4h|1d)$ ]] || { err "Temporalidad invalida."; return 1; }
+  local tf; ask tf " Temporalidad a revisar [15m] (1m, 5m, 7m, 11m, 15m, 30m, 1h, 4h, 1d): "; tf="${tf:-15m}"
+  [[ "$tf" =~ ^(1m|5m|7m|11m|15m|30m|1h|4h|1d)$ ]] || { err "Temporalidad invalida."; return 1; }
   if [ "$EUID" -eq 0 ] && id alertas >/dev/null 2>&1; then runuser -u alertas -- node "$APP_DIR/engtest.js" "$tf"
   else node "$APP_DIR/engtest.js" "$tf"; fi
 }

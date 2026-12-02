@@ -184,7 +184,8 @@ async function tick() {
 setInterval(tick, 5000);
 
 // ---- Velas envolventes: se revisa cuando cierra cada vela (solo las temporalidades que algún usuario pidió)
-const TF_MS = { '1m': 60e3, '5m': 300e3, '15m': 900e3, '1h': 3600e3, '4h': 14400e3, '1d': 86400e3 };
+const TF_MS = { '1m': 60e3, '5m': 300e3, '7m': 420e3, '11m': 660e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '4h': 14400e3, '1d': 86400e3 };
+const TF_MIN = { '7m': 7, '11m': 11 };   // Binance no las ofrece: se arman juntando velas de 1 minuto
 const engDone = {};            // 'BTCUSDT|15m' -> apertura de la última vela cerrada que ya se revisó
 function engulf(k, i) {        // k: velas {o, c}; devuelve 'up' | 'down' | null (misma regla que la página)
   if (i < 12) return null;
@@ -211,9 +212,15 @@ async function engCheck() {
         if (engDone[key] === lastOpen) continue;
         const prev = engDone[key]; engDone[key] = lastOpen;
         if (prev === undefined) continue;                // la primera vez solo se anota: no se avisa de una vela vieja
-        const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sy}&interval=${tf}&limit=20`);
+        const nb = TF_MIN[tf];
+        const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sy}&interval=${nb ? '1m' : tf}&limit=${nb ? 22 * nb : 20}`);
         if (!r.ok) { engDone[key] = prev; continue; }    // se reintenta en 10 s
-        const rows = (await r.json()).map(x => ({ t: x[0], o: +x[1], c: +x[4] }));
+        let rows = (await r.json()).map(x => ({ t: x[0], o: +x[1], c: +x[4] }));
+        if (nb) {                                        // juntar velas de 1 minuto en grupos de 7 u 11 minutos
+          const g = [];
+          for (const x of rows) { const b = Math.floor(x.t / ms) * ms, L = g[g.length - 1]; if (L && L.t === b) L.c = x.c; else g.push({ t: b, o: x.o, c: x.c }); }
+          rows = g;
+        }
         const i = rows.findIndex(x => x.t === lastOpen);
         const dir = i > 0 ? engulf(rows, i) : null;
         if (!dir) continue;
