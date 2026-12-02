@@ -2,22 +2,13 @@
 // Diagnóstico de velas envolventes: node engtest.js [1m|5m|15m|1h|4h|1d]
 // Muestra cuántas señales habría dado cada moneda y cómo está configurado cada usuario.
 const fs = require('fs'), path = require('path');
+const Ind = require('./indicators.js');
 const DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT').split(',');
 const tf = process.argv[2] || '15m';
 const MIN = { '7m': 7, '11m': 11 };   // se arman juntando velas de 1 minuto
 
-function engulf(k, i) {            // misma regla que el servidor y la página
-  if (i < 12) return null;
-  const bd = x => Math.abs(x.c - x.o), c = k[i], p = k[i - 1], bc = bd(c), bp = bd(p);
-  if (!bc || !bp) return null;
-  let avg = 0; for (let j = i - 10; j < i; j++) avg += bd(k[j]); avg /= 10;
-  if (bc < avg) return null;
-  const tol = bp * 0.1;
-  if (p.c < p.o && c.c > c.o && c.o <= p.c + tol && c.c >= p.o && k[i - 2].c < k[i - 5].c) return 'up';
-  if (p.c > p.o && c.c < c.o && c.o >= p.c - tol && c.c <= p.o && k[i - 2].c > k[i - 5].c) return 'down';
-  return null;
-}
+const engulf = Ind.engulf;   // misma regla que el servidor y la página
 const when = t => new Date(t).toLocaleString('es-PY', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 
 (async () => {

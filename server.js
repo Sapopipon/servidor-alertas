@@ -1,6 +1,7 @@
 'use strict';
 // Servidor de alertas y acceso. Solo necesita Node 18+ y el paquete web-push.
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
+const Ind = require('./indicators.js');
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -100,7 +101,7 @@ function users() {
 }
 let st = rd('state.json', {});
 const save = () => wr('state.json', st);
-const U = u => { const s = st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] }); if (!s.eng) s.eng = { on: false, tfs: ['15m'] }; return s; };
+const U = u => { const s = st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] }); if (!s.eng) s.eng = { on: false, tfs: ['15m'] }; if (!s.sig) s.sig = { stoch: false, div: false, hid: false, tfs: ['15m'] }; return s; };
 
 // ---- Sesiones por dispositivo (las guarda solo el servidor en sessions.json)
 let sess = rd('sessions.json', {}), sessDirty = false;
@@ -184,43 +185,39 @@ async function tick() {
 setInterval(tick, 5000);
 
 // ---- Velas envolventes: se revisa cuando cierra cada vela (solo las temporalidades que algún usuario pidió)
-const TF_MS = { '1m': 60e3, '5m': 300e3, '7m': 420e3, '11m': 660e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '4h': 14400e3, '1d': 86400e3 };
-const TF_MIN = { '7m': 7, '11m': 11 };   // Binance no las ofrece: se arman juntando velas de 1 minuto
-const engDone = {};            // 'BTCUSDT|15m' -> apertura de la última vela cerrada que ya se revisó
-function engulf(k, i) {        // k: velas {o, c}; devuelve 'up' | 'down' | null (misma regla que la página)
-  if (i < 12) return null;
-  const bd = x => Math.abs(x.c - x.o), c = k[i], p = k[i - 1], bc = bd(c), bp = bd(p);
-  if (!bc || !bp) return null;
-  let avg = 0; for (let j = i - 10; j < i; j++) avg += bd(k[j]); avg /= 10;
-  if (bc < avg) return null;
-  const tol = bp * 0.1;
-  if (p.c < p.o && c.c > c.o && c.o <= p.c + tol && c.c >= p.o && k[i - 2].c < k[i - 5].c) return 'up';
-  if (p.c > p.o && c.c < c.o && c.o >= p.c - tol && c.c <= p.o && k[i - 2].c > k[i - 5].c) return 'down';
-  return null;
+// Temporalidades: las de Binance se piden directo; cualquier otra (minutos, horas o días, ej. 7m, 45m, 90m, 3h) se arma
+// juntando velas de la temporalidad de Binance más grande que la divida exactamente. Mínimo 1 minuto, máximo 7 días.
+const NATIVE = { '1m': 60e3, '3m': 180e3, '5m': 300e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '2h': 7200e3, '4h': 14400e3, '6h': 21600e3, '8h': 28800e3, '12h': 43200e3, '1d': 86400e3 };
+function tfMs(tf) {
+  if (has(NATIVE, tf)) return NATIVE[tf];
+  const m = /^(\d{1,5})([mhd])$/.exec(String(tf));
+  const ms = m ? +m[1] * { m: 60e3, h: 3600e3, d: 86400e3 }[m[2]] : 0;
+  return ms >= 60e3 && ms <= 7 * 86400e3 ? ms : 0;
 }
+function tfBase(tf) {                       // -> [temporalidad base de Binance, cuántas velas base forman una]
+  const ms = tfMs(tf); if (!ms) return [null, 0];
+  if (has(NATIVE, tf)) return [tf, 1];
+  let b = '1m'; for (const k of Object.keys(NATIVE)) if (ms % NATIVE[k] === 0 && NATIVE[k] < ms && NATIVE[k] > NATIVE[b]) b = k;
+  return [b, ms / NATIVE[b]];
+}
+const engDone = {};            // 'BTCUSDT|15m' -> apertura de la última vela cerrada que ya se revisó
+const engulf = Ind.engulf;   // misma regla que la página (indicators.js)
 async function engCheck() {
   try {
     const us = users(), want = {};                       // temporalidad -> usuarios que la pidieron
     for (const u of Object.keys(st)) {
       const e = st[u].eng; if (!e || !e.on || !has(us, u) || !isActive(us[u])) continue;
-      for (const tf of e.tfs) if (has(TF_MS, tf)) (want[tf] = want[tf] || []).push(u);
+      for (const tf of e.tfs) if (tfMs(tf)) (want[tf] = want[tf] || []).push(u);
     }
     for (const tf of Object.keys(want)) {
-      const ms = TF_MS[tf], lastOpen = Math.floor((Date.now() - 3000) / ms) * ms - ms;   // última vela ya cerrada (3 s de margen)
+      const ms = tfMs(tf), lastOpen = Math.floor((Date.now() - 3000) / ms) * ms - ms;   // última vela ya cerrada (3 s de margen)
       for (const sy of SYMS) {
         const key = sy + '|' + tf;
         if (engDone[key] === lastOpen) continue;
         const prev = engDone[key]; engDone[key] = lastOpen;
         if (prev === undefined) continue;                // la primera vez solo se anota: no se avisa de una vela vieja
-        const nb = TF_MIN[tf];
-        const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sy}&interval=${nb ? '1m' : tf}&limit=${nb ? 22 * nb : 20}`);
-        if (!r.ok) { engDone[key] = prev; continue; }    // se reintenta en 10 s
-        let rows = (await r.json()).map(x => ({ t: x[0], o: +x[1], c: +x[4] }));
-        if (nb) {                                        // juntar velas de 1 minuto en grupos de 7 u 11 minutos
-          const g = [];
-          for (const x of rows) { const b = Math.floor(x.t / ms) * ms, L = g[g.length - 1]; if (L && L.t === b) L.c = x.c; else g.push({ t: b, o: x.o, c: x.c }); }
-          rows = g;
-        }
+        const rows = await getBars(sy, tf, 22);
+        if (!rows) { engDone[key] = prev; continue; }    // se reintenta en 10 s
         const i = rows.findIndex(x => x.t === lastOpen);
         const dir = i > 0 ? engulf(rows, i) : null;
         if (!dir) continue;
@@ -233,6 +230,61 @@ async function engCheck() {
   } catch (e) { console.error('eng', e.message); }
 }
 setInterval(engCheck, 10000);
+
+// ---- Stoch RSI y divergencias: se revisa al cerrar cada vela (solo temporalidades que algún usuario pidió)
+const sigDone = {}, sigSeen = {};
+async function getBars(sy, tf, need) {      // need = cuántas velas (de la temporalidad pedida) hacen falta como mínimo
+  const [bs, k] = tfBase(tf); if (!bs) return null;
+  const ms = tfMs(tf), total = Math.min(4000, need * k + k + 2);
+  let rows = [], end = null;
+  while (rows.length < total) {
+    const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sy}&interval=${bs}&limit=${Math.min(1000, total - rows.length)}${end ? '&endTime=' + end : ''}`);
+    if (!r.ok) { if (!rows.length) return null; break; }
+    const kl = await r.json(); if (!kl.length) break;
+    rows = kl.map(x => ({ t: x[0], o: +x[1], h: +x[2], l: +x[3], c: +x[4], v: +x[5] })).concat(rows); end = kl[0][0] - 1;
+  }
+  if (k > 1) {                                // juntar velas base en grupos de la temporalidad pedida
+    const g = [];
+    for (const x of rows) { const b = Math.floor(x.t / ms) * ms, L = g[g.length - 1]; if (L && L.t === b) { L.h = Math.max(L.h, x.h); L.l = Math.min(L.l, x.l); L.c = x.c; L.v += x.v; } else g.push({ ...x, t: b }); }
+    rows = g;
+  }
+  return rows;
+}
+async function sigCheck() {
+  try {
+    const us = users(), want = {};
+    for (const u of Object.keys(st)) {
+      const g = st[u].sig; if (!g || !(g.stoch || g.div) || !has(us, u) || !isActive(us[u])) continue;
+      for (const tf of g.tfs) if (tfMs(tf)) (want[tf] = want[tf] || []).push(u);
+    }
+    for (const tf of Object.keys(want)) {
+      const ms = tfMs(tf), lastOpen = Math.floor((Date.now() - 3000) / ms) * ms - ms;
+      for (const sy of SYMS) {
+        const key = sy + '|' + tf;
+        if (sigDone[key] === lastOpen) continue;
+        const prev = sigDone[key]; sigDone[key] = lastOpen;
+        if (prev === undefined) continue;                // la primera vez solo se anota
+        const rows = await getBars(sy, tf, 400);
+        if (!rows) { sigDone[key] = prev; continue; }
+        const i = rows.findIndex(x => x.t === lastOpen); if (i < 60) continue;
+        const bars = rows.slice(0, i + 1), coin = sy.replace('USDT', ''), msgs = [];
+        const e = Ind.stochRsi(bars.map(b => b.c)).ev.find(x => x.i === i);
+        if (e) msgs.push({ k: 'stoch', title: `Stoch RSI ${e.dir > 0 ? '▲ sale de sobreventa' : '▼ sale de sobrecompra'} · ${coin} ${tf}`, body: `Cierre ${fmt(bars[i].c)}` });
+        for (const hid of [false, true]) {
+          if (!want[tf].some(u => st[u].sig.div && !!st[u].sig.hid === hid)) continue;
+          for (const d of Ind.divAt(bars, i, { hidden: hid })) {
+            const k2 = `${key}|${d.kind}|${hid}`, pt = bars[d.p].t;
+            if (sigSeen[k2] === pt) continue; sigSeen[k2] = pt;   // un aviso por pivote
+            msgs.push({ k: 'div', hid, title: `${d.kind === 'neg' ? '▼ Divergencia bajista' : '▲ Divergencia alcista'}${hid ? ' oculta' : ''} · ${coin} ${tf}`, body: `${d.count} indicadores: ${d.names.join(', ')}` });
+          }
+        }
+        for (const m of msgs) for (const u of want[tf]) { const g = st[u].sig; if (m.k === 'stoch' ? g.stoch : (g.div && !!g.hid === m.hid)) notify(u, { title: m.title, body: m.body }); }
+        if (msgs.length) console.log(`senal ${sy} ${tf}: ${msgs.map(m => m.title).join(' | ')}`);
+      }
+    }
+  } catch (e) { console.error('sig', e.message); }
+}
+setInterval(sigCheck, 10000);
 
 // ---- API
 const fails = new Map();
@@ -270,7 +322,7 @@ http.createServer(async (req, res) => {
     const s = U(u);
 
     if (p === '/api/logout' && req.method === 'POST') { delete sess[req._sid]; saveSess(); return send(200, { ok: 1 }); }
-    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, data: s.data }); }
+    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, sig: s.sig, data: s.data }); }
 
     if (p === '/api/alerts' && req.method === 'POST') {
       const a = { id: crypto.randomUUID(), s: String(body.s), p: +body.p, dir: body.dir > 0 ? 1 : -1 };
@@ -281,8 +333,15 @@ http.createServer(async (req, res) => {
       const id = p.slice(12); s.alerts = s.alerts.filter(x => x.id !== id); save(); return send(200, { ok: 1 });
     }
     if (p === '/api/eng' && req.method === 'PUT') {
-      const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => has(TF_MS, t)).slice(0, 6);
+      const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => tfMs(t)).slice(0, 6);
       s.eng = { on: !!body.on, tfs: tfs.length ? [...new Set(tfs)] : ['15m'] }; save(); return send(200, { ok: 1 });
+    }
+    if (p === '/api/data/tfs' && req.method === 'PUT') {      // temporalidades personalizadas del usuario para el gráfico
+      s.data.tfs = (Array.isArray(body.v) ? body.v : []).map(String).filter(t => /^\d{1,5}[smhd]$/.test(t)).slice(0, 12); save(); return send(200, { ok: 1 });
+    }
+    if (p === '/api/sig' && req.method === 'PUT') {
+      const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => tfMs(t)).slice(0, 6);
+      s.sig = { stoch: !!body.stoch, div: !!body.div, hid: !!body.hid, tfs: tfs.length ? [...new Set(tfs)] : ['15m'] }; save(); return send(200, { ok: 1 });
     }
     if (p === '/api/move' && req.method === 'PUT') {
       s.move.on = !!body.on; s.move.pct = Math.min(50, Math.max(0.05, +body.pct || 0.5)); s.move.ref = {}; save(); return send(200, { ok: 1 });

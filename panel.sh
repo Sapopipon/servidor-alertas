@@ -337,7 +337,7 @@ install_all() {
 
   mkdir -p "$APP_DIR"
   [ -f "$SRC_DIR/server.js" ] || [ -f "$APP_DIR/server.js" ] || { err "No encuentro server.js junto a panel.sh"; return; }
-  if [ "$SRC_DIR" != "$APP_DIR" ]; then cp "$SRC_DIR/server.js" "$SRC_DIR/engtest.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; fi
+  if [ "$SRC_DIR" != "$APP_DIR" ]; then cp "$SRC_DIR/server.js" "$SRC_DIR/indicators.js" "$SRC_DIR/engtest.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; fi
   chmod +x "$APP_DIR/panel.sh"; ln -sf "$APP_DIR/panel.sh" /usr/local/bin/panel
   id alertas >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d "$APP_DIR" alertas
   mkdir -p "$APP_DIR/data"; chown -R alertas "$APP_DIR"
@@ -385,7 +385,7 @@ change_cert() { load_conf; paste_cert && systemctl reload caddy 2>/dev/null && o
 update_server() {
   if [ "$SRC_DIR" = "$APP_DIR" ]; then err "Sube los archivos nuevos a otra carpeta y ejecuta bash panel.sh desde allí."; return; fi
   [ -f "$SRC_DIR/server.js" ] || { err "No hay server.js en $SRC_DIR"; return; }
-  cp "$SRC_DIR/server.js" "$SRC_DIR/engtest.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; chown -R alertas "$APP_DIR"
+  cp "$SRC_DIR/server.js" "$SRC_DIR/indicators.js" "$SRC_DIR/engtest.js" "$SRC_DIR/package.json" "$SRC_DIR/panel.sh" "$APP_DIR/"; chown -R alertas "$APP_DIR"
   (cd "$APP_DIR" && runuser -u alertas -- npm install --omit=dev --no-audit --no-fund) && systemctl restart alertas && ok "Servidor actualizado"
 }
 

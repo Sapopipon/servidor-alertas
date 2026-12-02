@@ -65,7 +65,8 @@ Tu dirección será: https://tradin.conectando.top  (dominio en Cloudflare con p
    - Abre index.html y cambia  https://TUNOMBRE.duckdns.org  por
        https://tradin.conectando.top           (si usas el 443)
        https://tradin.conectando.top:8443      (si usas el 8443)
-   - Sube index.html y sw.js (juntos, en la misma carpeta) a GitHub Pages.
+   - Sube index.html, indicators.js y sw.js (juntos, en la misma carpeta) a GitHub Pages.
+   - indicators.js tambien va en el VPS junto a server.js (el panel lo copia solo).
 
 7) Notificaciones
    - En la página: entra con tu usuario y toca "Notificaciones".
