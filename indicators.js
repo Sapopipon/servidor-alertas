@@ -114,6 +114,12 @@
     if (p.c > p.o && c.c < c.o && c.o >= p.c - tol && c.c <= p.o && k[i - 2].c > k[i - 5].c) return 'down';
     return null;
   }
-  const api = { sma, ema, rma, rsi, macd, stochRsi, calc, divAt, divAll, engulf, NAMES };
+  // Estado del RSI en la última vela cerrada: sirve para calcular el RSI "en vivo" con el precio actual (Wilder)
+  const rsiState = (c, n) => {
+    const up = c.map((x, i) => i ? Math.max(x - c[i - 1], 0) : N), dn = c.map((x, i) => i ? Math.max(c[i - 1] - x, 0) : N);
+    const u = rma(up, n), d = rma(dn, n), i = c.length - 1;
+    return i > n && fin(u[i]) && fin(d[i]) ? { ag: u[i], al: d[i], last: c[i] } : null;
+  };
+  const api = { sma, ema, rma, rsi, rsiState, macd, stochRsi, calc, divAt, divAll, engulf, NAMES };
   if (typeof module === 'object' && module.exports) module.exports = api; else root.Ind = api;
 })(typeof window !== 'undefined' ? window : this);

@@ -8,6 +8,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const ORIGIN = process.env.ALLOWED_ORIGIN || 'https://sapopipon.github.io';
 const DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT,XAUUSDT').split(',');
+const LASTPX = {};   // último precio de cada moneda (lo llena tick)
 const FUT = new Set((process.env.FUT_SYMBOLS || 'XAUUSDT,XAGUSDT').split(','));   // contratos de Binance Futures (oro, plata): otro servidor de datos
 fs.mkdirSync(DIR, { recursive: true });
 
@@ -102,7 +103,7 @@ function users() {
 }
 let st = rd('state.json', {});
 const save = () => wr('state.json', st);
-const U = u => { const s = st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] }); if (!s.eng) s.eng = { on: false, tfs: ['15m'] }; if (!s.sig) s.sig = { stoch: false, div: false, hid: false, tfs: ['15m'] }; return s; };
+const U = u => { const s = st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] }); if (!s.eng) s.eng = { on: false, tfs: ['15m'] }; if (!s.rsi) s.rsi = { on: false, hi: 70, lo: 30, tfs: ['15m'] }; if (!s.sig) s.sig = { stoch: false, div: false, hid: false, tfs: ['15m'] }; return s; };
 
 // ---- Sesiones por dispositivo (las guarda solo el servidor en sessions.json)
 let sess = rd('sessions.json', {}), sessDirty = false;
@@ -159,6 +160,7 @@ async function tick() {
     if (r.ok) (await r.json()).forEach(t => px[t.symbol] = +t.price);
     await Promise.all(fut.map(async x => { try { const q = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=' + x); if (q.ok) px[x] = +(await q.json()).price; } catch (e) {} }));
     if (!Object.keys(px).length) return;
+    Object.assign(LASTPX, px);
     const us = users(); let changed = false;
     for (const u of Object.keys(st)) {
       if (!has(us, u)) { delete st[u]; changed = true; continue; }
@@ -289,6 +291,41 @@ async function sigCheck() {
 }
 setInterval(sigCheck, 10000);
 
+// ---- Alerta RSI: avisa EN VIVO cuando el RSI (14) toca la línea superior o la inferior.
+// Se guarda el estado del RSI al cierre de la última vela y se recalcula con el precio actual cada 5 s.
+const rsiC = {}, rsiZ = {};
+async function rsiCheck() {
+  try {
+    const us = users(), want = {};
+    for (const u of Object.keys(st)) {
+      const g = st[u].rsi; if (!g || !g.on || !has(us, u) || !isActive(us[u])) continue;
+      for (const tf of g.tfs) if (tfMs(tf)) (want[tf] = want[tf] || []).push(u);
+    }
+    for (const tf of Object.keys(want)) {
+      const ms = tfMs(tf), open = Math.floor(Date.now() / ms) * ms;
+      for (const sy of SYMS) {
+        const key = sy + '|' + tf, px = LASTPX[sy]; if (px == null) continue;
+        let c = rsiC[key];
+        if (!c || c.open !== open) {                       // vela nueva: recalcular con las velas ya cerradas
+          const rows = await getBars(sy, tf, 300); if (!rows) continue;
+          const state = Ind.rsiState(rows.filter(x => x.t < open).map(x => x.c), 14); if (!state) continue;
+          c = rsiC[key] = { open, ...state };
+        }
+        const ch = px - c.last, ag = (c.ag * 13 + Math.max(ch, 0)) / 14, al = (c.al * 13 + Math.max(-ch, 0)) / 14;
+        const v = al === 0 ? 100 : 100 - 100 / (1 + ag / al), coin = sy.replace('USDT', '');
+        for (const u of want[tf]) {
+          const g = st[u].rsi, zk = u + '|' + key, z = rsiZ[zk];
+          if (z === undefined) { rsiZ[zk] = v >= g.hi ? 'hi' : v <= g.lo ? 'lo' : ''; continue; }   // primera vez: solo se anota la zona
+          if (v >= g.hi && z !== 'hi') { rsiZ[zk] = 'hi'; notify(u, { title: `RSI ▲ toca ${g.hi} (sobrecompra) · ${coin} ${tf}`, body: `RSI ${v.toFixed(1)} · precio ${fmt(px)}` }); }
+          else if (v <= g.lo && z !== 'lo') { rsiZ[zk] = 'lo'; notify(u, { title: `RSI ▼ toca ${g.lo} (sobreventa) · ${coin} ${tf}`, body: `RSI ${v.toFixed(1)} · precio ${fmt(px)}` }); }
+          else if ((z === 'hi' && v < g.hi - 2) || (z === 'lo' && v > g.lo + 2)) rsiZ[zk] = '';       // se vuelve a armar al salir de la zona
+        }
+      }
+    }
+  } catch (e) { console.error('rsi', e.message); }
+}
+setInterval(rsiCheck, 5000);
+
 // ---- API
 const fails = new Map();
 http.createServer(async (req, res) => {
@@ -325,7 +362,7 @@ http.createServer(async (req, res) => {
     const s = U(u);
 
     if (p === '/api/logout' && req.method === 'POST') { delete sess[req._sid]; saveSess(); return send(200, { ok: 1 }); }
-    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, sig: s.sig, data: s.data }); }
+    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, sig: s.sig, rsi: s.rsi, data: s.data }); }
 
     if (p === '/api/alerts' && req.method === 'POST') {
       const a = { id: crypto.randomUUID(), s: String(body.s), p: +body.p, dir: body.dir > 0 ? 1 : -1 };
@@ -341,6 +378,14 @@ http.createServer(async (req, res) => {
     }
     if (p === '/api/data/tfs' && req.method === 'PUT') {      // temporalidades personalizadas del usuario para el gráfico
       s.data.tfs = (Array.isArray(body.v) ? body.v : []).map(String).filter(t => /^\d{1,5}[smhd]$/.test(t)).slice(0, 12); save(); return send(200, { ok: 1 });
+    }
+    if (p === '/api/rsi' && req.method === 'PUT') {
+      const num = (v, d) => { v = +v; return Number.isFinite(v) ? v : d; };
+      const hi = Math.min(99, Math.max(51, num(body.hi, 70))), lo = Math.min(49, Math.max(1, num(body.lo, 30)));
+      const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => tfMs(t)).slice(0, 6);
+      s.rsi = { on: !!body.on, hi, lo, tfs: tfs.length ? [...new Set(tfs)] : ['15m'] };
+      for (const k of Object.keys(rsiZ)) if (k.startsWith(u + '|')) delete rsiZ[k];
+      save(); return send(200, { ok: 1 });
     }
     if (p === '/api/sig' && req.method === 'PUT') {
       const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => tfMs(t)).slice(0, 6);
