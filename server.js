@@ -217,7 +217,11 @@ async function goldCandles(step, o = {}) {       // -> { ohlc: [{timestamp, open
       out = ((await r.json()).candles || []).filter(x => x.mid).map(x => ({ timestamp: String(Math.floor(+x.time)), open: x.mid.o, high: x.mid.h, low: x.mid.l, close: x.mid.c, volume: x.volume || 0 }));
     } else {
       const [iv, rg] = YF[step];
-      const r = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/XAUUSD%3DX?interval=${iv}&range=${rg}`, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+      let r;
+      for (const h of ['query1', 'query2']) {     // si un servidor de Yahoo rechaza, se prueba el otro
+        r = await fetch(`https://${h}.finance.yahoo.com/v8/finance/chart/XAUUSD%3DX?interval=${iv}&range=${rg}`, { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
+        if (r.ok) break;
+      }
       if (!r.ok) throw new Error('yahoo ' + r.status);
       const res = (await r.json()).chart.result[0], q = res.indicators.quote[0], ts = res.timestamp || [];
       for (let i = 0; i < ts.length; i++) if ([q.open[i], q.high[i], q.low[i], q.close[i]].every(v => v != null)) out.push({ timestamp: String(ts[i]), open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i], volume: (q.volume && q.volume[i]) || 0 });
@@ -226,7 +230,10 @@ async function goldCandles(step, o = {}) {       // -> { ohlc: [{timestamp, open
     }
     if (Object.keys(goldCache).length > 200) for (const k of Object.keys(goldCache)) delete goldCache[k];
     const v = { ohlc: out }; goldCache[key] = { t: Date.now(), v }; return v;
-  } catch (e) { if (c) return c.v; throw e; }     // si la fuente falla se usa la última respuesta guardada
+  } catch (e) {                                  // si la fuente falla se usa la última respuesta guardada
+    if (Date.now() - (goldCandles.lastLog || 0) > 60000) { goldCandles.lastLog = Date.now(); console.error('oro:', e.message); }   // queda en el registro del servicio
+    if (c) return c.v; throw e;
+  }
 }
 async function xauTicker() {                      // precio actual y variación 24 h (con velas de 5 min)
   const g = (await goldCandles(300, { limit: 400 })).ohlc; if (!g.length) return null;
@@ -489,7 +496,7 @@ http.createServer(async (req, res) => {
         if (p === '/api/xau/ticker') { const t = await xauTicker(); return t ? send(200, { ...t, symbol: 'XAUUSD' }) : send(502, {}); }
         const step = +q.get('step'); if (!has(YF, step)) return send(400, {});
         return send(200, { data: await goldCandles(step, { limit: +q.get('limit') || 1000, end: +q.get('end') || 0 }) });
-      } catch (e) { return send(502, {}); }
+      } catch (e) { return send(502, { error: String(e.message).slice(0, 60) }); }
     }
     if ((p === '/api/bs/ohlc' || p === '/api/bs/ticker') && req.method === 'GET') {   // datos públicos de Bitstamp: la app los pide por aquí
       const q = new URL(req.url, 'http://x').searchParams, pair = String(q.get('pair') || '').toUpperCase();
