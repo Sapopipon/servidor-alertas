@@ -7,7 +7,7 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const ORIGIN = process.env.ALLOWED_ORIGIN || 'https://sapopipon.github.io';
 const DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT,XAUUSDT,BTCUSD').split(',');
+const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT,XAUUSD,XAUUSDT,BTCUSD').split(',');
 const BS = new Set((process.env.BS_SYMBOLS || 'BTCUSD').split(','));   // pares en USD que vienen de Bitstamp (gratis, sin clave)
 const LASTPX = {};   // último precio de cada moneda (lo llena tick)
 const FUT = new Set((process.env.FUT_SYMBOLS || 'XAUUSDT,XAGUSDT').split(','));   // contratos de Binance Futures (oro, plata): otro servidor de datos
@@ -156,11 +156,12 @@ async function notify(u, payload) {
 // ---- Vigilante de precios (cada 5 segundos)
 async function tick() {
   try {
-    const px = {}, spot = SYMS.filter(x => !FUT.has(x) && !BS.has(x)), fut = SYMS.filter(x => FUT.has(x));
+    const px = {}, spot = SYMS.filter(x => !FUT.has(x) && !BS.has(x) && !XAU.has(x)), fut = SYMS.filter(x => FUT.has(x));
     const r = await fetch('https://data-api.binance.vision/api/v3/ticker/price?symbols=' + encodeURIComponent(JSON.stringify(spot)));
     if (r.ok) (await r.json()).forEach(t => px[t.symbol] = +t.price);
     await Promise.all(fut.map(async x => { try { const q = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=' + x); if (q.ok) px[x] = +(await q.json()).price; } catch (e) {} }));
     await Promise.all(SYMS.filter(x => BS.has(x)).map(async x => { try { const q = await fetch('https://www.bitstamp.net/api/v2/ticker/' + x.toLowerCase() + '/'); if (q.ok) px[x] = +(await q.json()).last; } catch (e) {} }));
+    await Promise.all(SYMS.filter(x => XAU.has(x)).map(async x => { try { const t = await xauTicker(); if (t) px[x] = +t.last; } catch (e) {} }));
     if (!Object.keys(px).length) return;
     Object.assign(LASTPX, px);
     const us = users(); let changed = false;
@@ -195,6 +196,44 @@ setInterval(tick, 5000);
 // Temporalidades: las de Binance se piden directo; cualquier otra (minutos, horas o días, ej. 7m, 45m, 90m, 3h) se arma
 // juntando velas de la temporalidad de Binance más grande que la divida exactamente. Mínimo 1 minuto, máximo 7 días.
 const NATIVE_BS = { '1m': 60e3, '3m': 180e3, '5m': 300e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '2h': 7200e3, '4h': 14400e3, '6h': 21600e3, '12h': 43200e3, '1d': 86400e3, '3d': 259200e3 };
+const XAU = new Set((process.env.XAU_SYMBOLS || 'XAUUSD').split(','));   // oro spot real (XAUUSD, como en TradingView)
+const NATIVE_X = { '1m': 60e3, '5m': 300e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '1d': 86400e3 };
+// Fuente del oro spot: OANDA si hay token (archivo data/oanda.token o variable OANDA_TOKEN): es la misma que muestra TradingView.
+// Sin token se usa Yahoo Finance (XAUUSD=X): gratis y sin clave, pero no es oficial y puede limitar el uso.
+const oandaToken = () => { try { return (process.env.OANDA_TOKEN || fs.readFileSync(path.join(DIR, 'oanda.token'), 'utf8')).trim(); } catch (e) { return ''; } };
+const OANDA_HOST = process.env.OANDA_HOST || 'api-fxpractice.oanda.com';
+const GRAN = { 60: 'M1', 300: 'M5', 900: 'M15', 1800: 'M30', 3600: 'H1', 86400: 'D' };
+const YF = { 60: ['1m', '7d'], 300: ['5m', '60d'], 900: ['15m', '60d'], 1800: ['30m', '60d'], 3600: ['60m', '730d'], 86400: ['1d', '5y'] };
+const goldCache = {};
+async function goldCandles(step, o = {}) {       // -> { ohlc: [{timestamp, open, high, low, close, volume}] }: las últimas `limit` velas hasta `end` (segundos)
+  const limit = Math.min(1000, o.limit || 1000), end = o.end || 0, tok = oandaToken(), key = `${tok ? 'o' : 'y'}|${step}|${limit}|${end}`;
+  const c = goldCache[key], ttl = end ? 60000 : (step <= 300 ? 2000 : 5000);
+  if (c && Date.now() - c.t < ttl) return c.v;
+  try {
+    let out = [];
+    if (tok) {
+      const r = await fetch(`https://${OANDA_HOST}/v3/instruments/XAU_USD/candles?granularity=${GRAN[step]}&count=${limit}&price=M&dateTimeFormat=UNIX${end ? '&to=' + end : ''}`, { headers: { Authorization: 'Bearer ' + tok } });
+      if (!r.ok) throw new Error('oanda ' + r.status);
+      out = ((await r.json()).candles || []).filter(x => x.mid).map(x => ({ timestamp: String(Math.floor(+x.time)), open: x.mid.o, high: x.mid.h, low: x.mid.l, close: x.mid.c, volume: x.volume || 0 }));
+    } else {
+      const [iv, rg] = YF[step];
+      const r = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/XAUUSD%3DX?interval=${iv}&range=${rg}`, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+      if (!r.ok) throw new Error('yahoo ' + r.status);
+      const res = (await r.json()).chart.result[0], q = res.indicators.quote[0], ts = res.timestamp || [];
+      for (let i = 0; i < ts.length; i++) if ([q.open[i], q.high[i], q.low[i], q.close[i]].every(v => v != null)) out.push({ timestamp: String(ts[i]), open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i], volume: (q.volume && q.volume[i]) || 0 });
+      if (end) out = out.filter(x => +x.timestamp <= end);
+      out = out.slice(-limit);
+    }
+    if (Object.keys(goldCache).length > 200) for (const k of Object.keys(goldCache)) delete goldCache[k];
+    const v = { ohlc: out }; goldCache[key] = { t: Date.now(), v }; return v;
+  } catch (e) { if (c) return c.v; throw e; }     // si la fuente falla se usa la última respuesta guardada
+}
+async function xauTicker() {                      // precio actual y variación 24 h (con velas de 5 min)
+  const g = (await goldCandles(300, { limit: 400 })).ohlc; if (!g.length) return null;
+  const last = g[g.length - 1], t24 = +last.timestamp - 86400; let ref = g[0];
+  for (const x of g) { if (+x.timestamp <= t24) ref = x; else break; }
+  return { last: last.close, open_24: ref.open, percent_change_24: (+last.close / +ref.open - 1) * 100 };
+}
 const NATIVE = { '1m': 60e3, '3m': 180e3, '5m': 300e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '2h': 7200e3, '4h': 14400e3, '6h': 21600e3, '8h': 28800e3, '12h': 43200e3, '1d': 86400e3 };
 function tfMs(tf) {
   if (has(NATIVE, tf)) return NATIVE[tf];
@@ -242,18 +281,25 @@ setInterval(engCheck, 10000);
 // ---- Stoch RSI y divergencias: se revisa al cerrar cada vela (solo temporalidades que algún usuario pidió)
 const sigDone = {}, sigSeen = {};
 async function getBars(sy, tf, need) {      // need = cuántas velas (de la temporalidad pedida) hacen falta como mínimo
-  const isBs = BS.has(sy), T = isBs ? NATIVE_BS : NATIVE, [bs, k] = tfBase(tf, T); if (!bs) return null;
+  const isBs = BS.has(sy), isX = XAU.has(sy), T = isBs ? NATIVE_BS : isX ? NATIVE_X : NATIVE, [bs, k] = tfBase(tf, T); if (!bs) return null;
   const ms = tfMs(tf), total = Math.min(4000, need * k + k + 2);
   let rows = [], end = null;
   while (rows.length < total) {
     const lim = Math.min(1000, total - rows.length);
-    const url = isBs ? `https://www.bitstamp.net/api/v2/ohlc/${sy.toLowerCase()}/?step=${T[bs] / 1000}&limit=${lim}${end ? '&end=' + Math.floor(end / 1000) : ''}`
-      : `${FUT.has(sy) ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'}/klines?symbol=${sy}&interval=${bs}&limit=${lim}${end ? '&endTime=' + end : ''}`;
-    const r = await fetch(url);
-    if (!r.ok) { if (!rows.length) return null; break; }
-    const j = await r.json(), kl = isBs ? ((j.data && j.data.ohlc) || []).map(x => [+x.timestamp * 1000, x.open, x.high, x.low, x.close, x.volume]) : j;
+    let kl;
+    if (isX) {                                  // oro spot: Yahoo / OANDA
+      let g; try { g = await goldCandles(T[bs] / 1000, { limit: lim, end: end ? Math.floor(end / 1000) : 0 }); } catch (e) { if (!rows.length) return null; break; }
+      kl = g.ohlc.map(x => [+x.timestamp * 1000, x.open, x.high, x.low, x.close, x.volume]);
+    } else {
+      const url = isBs ? `https://www.bitstamp.net/api/v2/ohlc/${sy.toLowerCase()}/?step=${T[bs] / 1000}&limit=${lim}${end ? '&end=' + Math.floor(end / 1000) : ''}`
+        : `${FUT.has(sy) ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'}/klines?symbol=${sy}&interval=${bs}&limit=${lim}${end ? '&endTime=' + end : ''}`;
+      const r = await fetch(url);
+      if (!r.ok) { if (!rows.length) return null; break; }
+      const j = await r.json(); kl = isBs ? ((j.data && j.data.ohlc) || []).map(x => [+x.timestamp * 1000, x.open, x.high, x.low, x.close, x.volume]) : j;
+    }
     if (!kl.length) break;
     rows = kl.map(x => ({ t: x[0], o: +x[1], h: +x[2], l: +x[3], c: +x[4], v: +x[5] })).concat(rows); end = kl[0][0] - 1;
+    if (isX && kl.length < lim) break;          // Yahoo entrega todo el rango de una vez: no hay más páginas
   }
   if (k > 1) {                                // juntar velas base en grupos de la temporalidad pedida
     const g = [];
@@ -436,6 +482,15 @@ http.createServer(async (req, res) => {
     if (p === '/api/logout' && req.method === 'POST') { delete sess[req._sid]; saveSess(); return send(200, { ok: 1 }); }
     if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, sig: s.sig, rsi: s.rsi, harm: s.harm, strat: s.strat, data: s.data }); }
 
+    if ((p === '/api/xau/ohlc' || p === '/api/xau/ticker') && req.method === 'GET') {   // oro spot (XAUUSD): la app lo pide por aquí
+      const q = new URL(req.url, 'http://x').searchParams;
+      if (!XAU.has(String(q.get('pair') || '').toUpperCase())) return send(400, {});
+      try {
+        if (p === '/api/xau/ticker') { const t = await xauTicker(); return t ? send(200, { ...t, symbol: 'XAUUSD' }) : send(502, {}); }
+        const step = +q.get('step'); if (!has(YF, step)) return send(400, {});
+        return send(200, { data: await goldCandles(step, { limit: +q.get('limit') || 1000, end: +q.get('end') || 0 }) });
+      } catch (e) { return send(502, {}); }
+    }
     if ((p === '/api/bs/ohlc' || p === '/api/bs/ticker') && req.method === 'GET') {   // datos públicos de Bitstamp: la app los pide por aquí
       const q = new URL(req.url, 'http://x').searchParams, pair = String(q.get('pair') || '').toUpperCase();
       if (!BS.has(pair)) return send(400, {});

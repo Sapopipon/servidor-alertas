@@ -71,3 +71,11 @@ Tu dirección será: https://tradin.conectando.top  (dominio en Cloudflare con p
 7) Notificaciones
    - En la página: entra con tu usuario y toca "Notificaciones".
    - iPhone: primero agrega la página a la pantalla de inicio (Safari > Compartir).
+
+
+ORO XAUUSD (spot, como TradingView)
+  - Sin configurar nada, el servidor usa Yahoo Finance (gratis, sin clave; no es oficial y puede limitar el uso).
+  - Para el MISMO precio que TradingView (OANDA): crea una cuenta demo gratis en OANDA, en "Manage API Access"
+    genera un token y en el VPS ejecuta:
+        echo "TU_TOKEN" > /opt/servidor/data/oanda.token && chown alertas /opt/servidor/data/oanda.token && systemctl restart alertas
+    (para una cuenta real: OANDA_HOST=api-fxtrade.oanda.com en el servicio).
