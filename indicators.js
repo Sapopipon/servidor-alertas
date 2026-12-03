@@ -120,6 +120,157 @@
     const u = rma(up, n), d = rma(dn, n), i = c.length - 1;
     return i > n && fin(u[i]) && fin(d[i]) ? { ag: u[i], al: d[i], last: c[i] } : null;
   };
-  const api = { sma, ema, rma, rsi, rsiState, macd, stochRsi, calc, divAt, divAll, engulf, NAMES };
+  // ---- Multi Oscillator (portado del script "Multi Oscillator" de Pine v3, valores por defecto):
+  // Osc 1 = precio (cuerpo de la vela + soporte/resistencia por mechas), Osc 2 = flow (cambio de precio), Osc 3 = volumen.
+  // Cada señal pasa por: filtro Laguerre(8) -> pasa-altos de Ehlers(30) -> normalización RMS(30).
+  const laguerre = (x, len) => {
+    const a = Math.exp((1 - len) / 20), o = []; let l0 = 0, l1 = 0, l2 = 0, l3 = 0;
+    for (const v of x) {
+      const p0 = l0, p1 = l1, p2 = l2;
+      l0 = a * nz(v) + (1 - a) * p0; l1 = -(1 - a) * l0 + p0 + (1 - a) * l1; l2 = -(1 - a) * l1 + p1 + (1 - a) * l2; l3 = -(1 - a) * l2 + p2 + (1 - a) * l3;
+      o.push((l0 + 2 * l1 + 2 * l2 + l3) / 6);
+    }
+    return o;
+  };
+  const highPass = (x, len) => {
+    const w = Math.SQRT2 * Math.PI / len, al = (Math.cos(w) + Math.sin(w) - 1) / Math.cos(w), k = (1 - al / 2) * (1 - al / 2), o = []; let y1 = 0, y2 = 0;
+    for (let i = 0; i < x.length; i++) {
+      const y = k * (nz(x[i]) - 2 * (i > 0 ? nz(x[i - 1]) : 0) + (i > 1 ? nz(x[i - 2]) : 0)) + 2 * (1 - al) * y1 - (1 - al) * (1 - al) * y2;
+      o.push(y); y2 = y1; y1 = y;
+    }
+    return o;
+  };
+  const normRms = (x, len) => x.map((v, i) => { let s = 0; for (let k = 0; k < len; k++) s += i - k >= 0 ? x[i - k] * x[i - k] : 0; return s > 0 ? v / Math.sqrt(s / len) : 0; });
+  const oscOf = x => normRms(highPass(laguerre(x, 8), 30), 30);
+  function multiOsc(B) {
+    const n = B.length, flow = B.map((b, i) => i ? (b.h + b.l + b.c) / 3 - (B[i - 1].h + B[i - 1].l + B[i - 1].c) / 3 : 0);
+    const sg = (a, b) => (a > b ? 1 : a < b ? -1 : 0);
+    const tw = B.map((b, i) => (b.h + Math.max(b.c, b.o)) / 2 * (i ? sg(b.h, B[i - 1].h) : 0));
+    const bw = B.map((b, i) => (Math.min(b.c, b.o) + b.l) / 2 * (i ? sg(b.l, B[i - 1].l) : 0));
+    const top = oscOf(tw), bot = oscOf(bw), diff = [], col = [];
+    for (let i = 0; i < n; i++) {
+      const t = top[i], b = bot[i];
+      diff.push(b > 0 && t > 0 ? Math.abs(b - t) : b < 0 && t < 0 ? -Math.abs(b - t) : t + b);   // igual que el original
+      col.push(Math.abs(b) >= Math.abs(t) ? (b >= 0 ? 'rgba(0,255,0,0.44)' : 'rgba(0,248,0,0.19)') : (t <= 0 ? 'rgba(255,64,64,0.56)' : 'rgba(248,64,64,0.31)'));
+    }
+    return {
+      body: oscOf(B.map(b => (b.c + b.o) / 2)), flow: oscOf(flow), diff, col,
+      vol: oscOf(B.map(b => b.h === b.l ? 0 : b.v * (2 * b.c - b.l - b.h) / (b.h - b.l))),
+    };
+  }
+
+  // ---- Patrones armónicos XABCD (portado de "harmonic-scanner-ai", MIT). Es un escáner de reglas (Fibonacci), no una predicción.
+  const PAT = {
+    Gartley: { ab_xa: [0.55, 0.70], bc_ab: [0.35, 0.92], cd_bc: [1.2, 1.7], xd_xa: [0.72, 0.85] },
+    Bat: { ab_xa: [0.35, 0.55], bc_ab: [0.35, 0.92], cd_bc: [1.5, 2.8], xd_xa: [0.82, 0.95] },
+    Butterfly: { ab_xa: [0.70, 0.87], bc_ab: [0.35, 0.92], cd_bc: [1.5, 2.8], xd_xa: [1.15, 1.40] },
+    Crab: { ab_xa: [0.35, 0.65], bc_ab: [0.35, 0.92], cd_bc: [2.0, 3.8], xd_xa: [1.50, 1.72] },
+    Shark: { ab_xa: [0.40, 0.65], bc_ab: [1.0, 1.7], cd_bc: [1.5, 2.4], xd_xa: [0.82, 0.95] },
+    Stingray: { ab_xa: [0.55, 0.75], bc_ab: [0.75, 1.0], cd_bc: [0.8, 1.5], xd_xa: [1.40, 1.70] },
+  };
+  const inR = (v, r, f) => v >= r[0] * (f ? f[0] : 1) && v <= r[1] * (f ? f[1] : 1);
+  function emaSeed(c, p) { if (c.length < p) return c[c.length - 1]; const k = 2 / (p + 1); let e = 0; for (let i = 0; i < p; i++) e += c[i]; e /= p; for (let i = p; i < c.length; i++) e = (c[i] - e) * k + e; return e; }
+  function harmonics(B, o) {
+    o = Object.assign({ minRR: 1.3, maxDist: 5, minSwing: 0.3 }, o);
+    const n = B.length; if (n < 30) return null;
+    const cur = B[n - 1].c, c = B.map(b => b.c), rsiLast = rsi(c, 14)[n - 1], e20 = emaSeed(c, 20), e50 = emaSeed(c, 50), up = e20 > e50, down = e20 < e50;
+    const seen = new Set(); let sw = [];
+    for (const lb of [3, 5, 7, 10]) {
+      const hs = [], ls = [];
+      for (let i = lb; i < n - lb; i++) {
+        let ih = true, il = true;
+        for (let j = i - lb; j <= i + lb; j++) { if (j === i) continue; if (B[i].h < B[j].h) ih = false; if (B[i].l > B[j].l) il = false; }
+        if (ih) hs.push({ idx: i, type: 'H', price: B[i].h }); if (il) ls.push({ idx: i, type: 'L', price: B[i].l });
+      }
+      for (const q of hs.concat(ls)) if (!seen.has(q.idx)) { sw.push(q); seen.add(q.idx); }
+    }
+    sw.sort((a, b) => a.idx - b.idx);
+    if (sw.length < 4) return null;
+    const f = [sw[0]];                                        // se descartan los giros muy pequeños (< 0.3 %)
+    for (const q of sw.slice(1)) {
+      const last = f[f.length - 1];
+      if (Math.abs(q.price - last.price) / last.price * 100 >= o.minSwing) f.push(q);
+      else if ((q.type === 'H' && q.price > last.price) || (q.type === 'L' && q.price < last.price)) f[f.length - 1] = q;
+    }
+    if (f.length < 4) return null;
+    let vAvg = 0; for (let i = Math.max(0, n - 21); i < n - 1; i++) vAvg += B[i].v; vAvg /= Math.max(1, Math.min(20, n - 1));
+    const spike = vAvg > 0 && B[n - 1].v > vAvg * 1.5;       // pico de volumen real (el original usaba el movimiento del precio)
+    let best = null;
+    for (let i = Math.max(0, f.length - 60); i < f.length - 3; i++) {
+      const [X, A, Bq, C] = [f[i], f[i + 1], f[i + 2], f[i + 3]];
+      if (X.type === A.type || A.type === Bq.type || Bq.type === C.type) continue;
+      const xa = Math.abs(A.price - X.price), ab = Math.abs(Bq.price - A.price), bc = Math.abs(C.price - Bq.price);
+      if (!xa || !ab || !bc) continue;
+      for (const name of Object.keys(PAT)) {
+        const r = PAT[name], abxa = ab / xa, bcab = bc / ab;
+        if (!inR(abxa, r.ab_xa) || !inR(bcab, r.bc_ab)) continue;
+        // Geometría estándar: si XA sube el patrón es alcista y termina en un mínimo (D < C); si baja, es bajista y termina en un máximo.
+        // D se mide desde A (retroceso o extensión de XA). El script original lo medía desde X, y dejaba D del lado equivocado.
+        const bull = A.price > X.price;
+        if (bull ? !(Bq.price < A.price && C.price > Bq.price) : !(Bq.price > A.price && C.price < Bq.price)) continue;
+        const xd = (r.xd_xa[0] + r.xd_xa[1]) / 2, d = bull ? A.price - xa * xd : A.price + xa * xd;
+        if (bull ? !(d < C.price) : !(d > C.price)) continue;
+        const cdbc = Math.abs(d - C.price) / bc;
+        if (!inR(cdbc, r.cd_bc, [0.6, 1.4])) continue;
+        if (bull ? !down : !up) continue;                      // son patrones de giro: se exige tendencia contraria
+        const dist = Math.abs(cur - d) / cur * 100; if (dist > o.maxDist) continue;
+        const rsiOk = bull ? rsiLast < 35 : rsiLast > 65;
+        const strength = dist <= 3 || rsiOk || spike ? 'STRONG' : 'WATCH';
+        const sl = bull ? d * 0.995 : d * 1.005, tp1 = d + (A.price - d) * 0.382, tp2 = d + (A.price - d) * 0.618, rr = Math.abs(tp1 - d) / Math.abs(d - sl);   // objetivos: 38.2 % y 61.8 % del tramo A-D
+        if (!(rr >= o.minRR)) continue;
+        if (!best || dist < best.dist) best = { name, dir: bull ? 'BUY' : 'SELL', strength, d, sl, tp1, tp2, rr, dist, rsi: rsiLast, spike,
+          x: { i: X.idx, p: X.price }, a: { i: A.idx, p: A.price }, b: { i: Bq.idx, p: Bq.price }, c: { i: C.idx, p: C.price }, ratios: { abxa, bcab, cdbc } };
+      }
+    }
+    return best;
+  }
+  // ---- Estrategias de los scripts de oro (Pine): señales + simulación histórica (backtest) con stop/objetivo por ATR
+  const atrArr = (B, n) => rma(B.map((b, i) => i ? Math.max(b.h - b.l, Math.abs(b.h - B[i - 1].c), Math.abs(b.l - B[i - 1].c)) : b.h - b.l), n);
+  const hourOf = b => (b.t == null ? 12 : new Date((b.t > 1e11 ? b.t / 1000 : b.t) * 1000).getUTCHours());
+  const STR = { cruce: 'Cruce EMA 9/21 + ATR', sesion: 'Cruce EMA 9/21 + sesión 8-17 UTC', rsi: 'RSI en tendencia (EMA 200)' };
+  const SDEF = { fast: 9, slow: 21, atr: 14, sl: 2, tp: 3, s0: 8, s1: 17, trend: 200, rsiLen: 14, rsiLvl: 40, cost: 0.05 };
+  function strat(name, B, o) {            // señales en el cierre de la vela i: {i, dir: 1 compra / -1 venta, atr}
+    o = Object.assign({}, SDEF, o);
+    const c = B.map(b => b.c), n = B.length, at = atrArr(B, o.atr), sig = [];
+    if (name === 'rsi') {                  // solo compras: precio sobre la EMA 200 y el RSI vuelve a subir de 40
+      const e = ema(c, o.trend), r = rsi(c, o.rsiLen);
+      for (let i = 1; i < n; i++) if (fin(at[i]) && fin(r[i - 1]) && c[i] > e[i] && r[i] > o.rsiLvl && r[i - 1] <= o.rsiLvl) sig.push({ i, dir: 1, atr: at[i] });
+    } else {                               // cruce de medias (con filtro de sesión en 'sesion')
+      const f = ema(c, o.fast), sl = ema(c, o.slow);
+      for (let i = o.slow; i < n; i++) {
+        if (!fin(at[i])) continue;
+        const up = f[i] > sl[i] && f[i - 1] <= sl[i - 1], dn = f[i] < sl[i] && f[i - 1] >= sl[i - 1];
+        if (!up && !dn) continue;
+        if (name === 'sesion') { const h = hourOf(B[i]); if (h < o.s0 || h >= o.s1) continue; }
+        sig.push({ i, dir: up ? 1 : -1, atr: at[i] });
+      }
+    }
+    return sig;
+  }
+  // Entrada en la apertura de la vela siguiente; stop y objetivo = ATR de la señal x múltiplo; un solo trade a la vez;
+  // si una vela toca stop y objetivo a la vez se asume el stop (lo más prudente); 'sesion' cierra al terminar la sesión.
+  function backtest(B, sig, name, o) {
+    o = Object.assign({}, SDEF, o);
+    const trades = []; let busy = -1;
+    for (const g of sig) {
+      const e = g.i + 1; if (e >= B.length || e <= busy) continue;
+      const px = B[e].o, risk = g.atr * o.sl, sl = px - g.dir * risk, tp = px + g.dir * g.atr * o.tp;
+      let ex = B[B.length - 1].c, xi = B.length - 1, open = true;
+      for (let j = e; j < B.length; j++) {
+        const b = B[j];
+        if (g.dir > 0 ? b.l <= sl : b.h >= sl) { ex = sl; xi = j; open = false; break; }
+        if (g.dir > 0 ? b.h >= tp : b.l <= tp) { ex = tp; xi = j; open = false; break; }
+        if (name === 'sesion' && hourOf(b) >= o.s1) { ex = b.c; xi = j; open = false; break; }
+      }
+      trades.push({ i: e, x: xi, dir: g.dir, px, sl, tp, ex, open, r: ((ex - px) * g.dir - px * o.cost / 100) / risk });
+      busy = xi;
+    }
+    const done = trades.filter(t => !t.open), wins = done.filter(t => t.r > 0);
+    let sw = 0, sL = 0, eq = 0, pk = 0, dd = 0;
+    for (const t of done) { if (t.r > 0) sw += t.r; else sL += -t.r; eq += t.r; pk = Math.max(pk, eq); dd = Math.max(dd, pk - eq); }
+    return { trades, stats: { n: done.length, wr: done.length ? wins.length / done.length * 100 : 0, exp: done.length ? eq / done.length : 0, pf: sL ? sw / sL : (sw ? Infinity : 0), total: eq, dd } };
+  }
+  const compare = (B, o) => Object.keys(STR).map(k => ({ name: k, label: STR[k], ...backtest(B, strat(k, B, o), k, o).stats }));
+  const api = { strat, backtest, compare, STR, atrArr, multiOsc, harmonics, sma, ema, rma, rsi, rsiState, macd, stochRsi, calc, divAt, divAll, engulf, NAMES };
   if (typeof module === 'object' && module.exports) module.exports = api; else root.Ind = api;
 })(typeof window !== 'undefined' ? window : this);

@@ -7,7 +7,8 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const ORIGIN = process.env.ALLOWED_ORIGIN || 'https://sapopipon.github.io';
 const DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT,XAUUSDT').split(',');
+const SYMS = (process.env.SYMBOLS || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,PAXGUSDT,XAUUSDT,BTCUSD').split(',');
+const BS = new Set((process.env.BS_SYMBOLS || 'BTCUSD').split(','));   // pares en USD que vienen de Bitstamp (gratis, sin clave)
 const LASTPX = {};   // último precio de cada moneda (lo llena tick)
 const FUT = new Set((process.env.FUT_SYMBOLS || 'XAUUSDT,XAGUSDT').split(','));   // contratos de Binance Futures (oro, plata): otro servidor de datos
 fs.mkdirSync(DIR, { recursive: true });
@@ -103,7 +104,7 @@ function users() {
 }
 let st = rd('state.json', {});
 const save = () => wr('state.json', st);
-const U = u => { const s = st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] }); if (!s.eng) s.eng = { on: false, tfs: ['15m'] }; if (!s.rsi) s.rsi = { on: false, hi: 70, lo: 30, tfs: ['15m'] }; if (!s.sig) s.sig = { stoch: false, div: false, hid: false, tfs: ['15m'] }; return s; };
+const U = u => { const s = st[u] || (st[u] = { alerts: [], move: { on: false, pct: 0.5, ref: {} }, data: {}, subs: [] }); if (!s.eng) s.eng = { on: false, tfs: ['15m'] }; if (!s.rsi) s.rsi = { on: false, hi: 70, lo: 30, tfs: ['15m'] }; if (!s.harm) s.harm = { on: false, tfs: ['1h'] }; if (!s.strat) s.strat = { on: false, name: 'cruce', tfs: ['15m'] }; if (!s.sig) s.sig = { stoch: false, div: false, hid: false, tfs: ['15m'] }; return s; };
 
 // ---- Sesiones por dispositivo (las guarda solo el servidor en sessions.json)
 let sess = rd('sessions.json', {}), sessDirty = false;
@@ -155,10 +156,11 @@ async function notify(u, payload) {
 // ---- Vigilante de precios (cada 5 segundos)
 async function tick() {
   try {
-    const px = {}, spot = SYMS.filter(x => !FUT.has(x)), fut = SYMS.filter(x => FUT.has(x));
+    const px = {}, spot = SYMS.filter(x => !FUT.has(x) && !BS.has(x)), fut = SYMS.filter(x => FUT.has(x));
     const r = await fetch('https://data-api.binance.vision/api/v3/ticker/price?symbols=' + encodeURIComponent(JSON.stringify(spot)));
     if (r.ok) (await r.json()).forEach(t => px[t.symbol] = +t.price);
     await Promise.all(fut.map(async x => { try { const q = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=' + x); if (q.ok) px[x] = +(await q.json()).price; } catch (e) {} }));
+    await Promise.all(SYMS.filter(x => BS.has(x)).map(async x => { try { const q = await fetch('https://www.bitstamp.net/api/v2/ticker/' + x.toLowerCase() + '/'); if (q.ok) px[x] = +(await q.json()).last; } catch (e) {} }));
     if (!Object.keys(px).length) return;
     Object.assign(LASTPX, px);
     const us = users(); let changed = false;
@@ -192,6 +194,7 @@ setInterval(tick, 5000);
 // ---- Velas envolventes: se revisa cuando cierra cada vela (solo las temporalidades que algún usuario pidió)
 // Temporalidades: las de Binance se piden directo; cualquier otra (minutos, horas o días, ej. 7m, 45m, 90m, 3h) se arma
 // juntando velas de la temporalidad de Binance más grande que la divida exactamente. Mínimo 1 minuto, máximo 7 días.
+const NATIVE_BS = { '1m': 60e3, '3m': 180e3, '5m': 300e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '2h': 7200e3, '4h': 14400e3, '6h': 21600e3, '12h': 43200e3, '1d': 86400e3, '3d': 259200e3 };
 const NATIVE = { '1m': 60e3, '3m': 180e3, '5m': 300e3, '15m': 900e3, '30m': 1800e3, '1h': 3600e3, '2h': 7200e3, '4h': 14400e3, '6h': 21600e3, '8h': 28800e3, '12h': 43200e3, '1d': 86400e3 };
 function tfMs(tf) {
   if (has(NATIVE, tf)) return NATIVE[tf];
@@ -199,11 +202,11 @@ function tfMs(tf) {
   const ms = m ? +m[1] * { m: 60e3, h: 3600e3, d: 86400e3 }[m[2]] : 0;
   return ms >= 60e3 && ms <= 7 * 86400e3 ? ms : 0;
 }
-function tfBase(tf) {                       // -> [temporalidad base de Binance, cuántas velas base forman una]
+function tfBase(tf, T = NATIVE) {           // -> [temporalidad base, cuántas velas base forman una]
   const ms = tfMs(tf); if (!ms) return [null, 0];
-  if (has(NATIVE, tf)) return [tf, 1];
-  let b = '1m'; for (const k of Object.keys(NATIVE)) if (ms % NATIVE[k] === 0 && NATIVE[k] < ms && NATIVE[k] > NATIVE[b]) b = k;
-  return [b, ms / NATIVE[b]];
+  if (has(T, tf)) return [tf, 1];
+  let b = '1m'; for (const k of Object.keys(T)) if (ms % T[k] === 0 && T[k] < ms && T[k] > T[b]) b = k;
+  return [b, ms / T[b]];
 }
 const engDone = {};            // 'BTCUSDT|15m' -> apertura de la última vela cerrada que ya se revisó
 const engulf = Ind.engulf;   // misma regla que la página (indicators.js)
@@ -239,13 +242,17 @@ setInterval(engCheck, 10000);
 // ---- Stoch RSI y divergencias: se revisa al cerrar cada vela (solo temporalidades que algún usuario pidió)
 const sigDone = {}, sigSeen = {};
 async function getBars(sy, tf, need) {      // need = cuántas velas (de la temporalidad pedida) hacen falta como mínimo
-  const [bs, k] = tfBase(tf); if (!bs) return null;
+  const isBs = BS.has(sy), T = isBs ? NATIVE_BS : NATIVE, [bs, k] = tfBase(tf, T); if (!bs) return null;
   const ms = tfMs(tf), total = Math.min(4000, need * k + k + 2);
   let rows = [], end = null;
   while (rows.length < total) {
-    const r = await fetch(`${FUT.has(sy) ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'}/klines?symbol=${sy}&interval=${bs}&limit=${Math.min(1000, total - rows.length)}${end ? '&endTime=' + end : ''}`);
+    const lim = Math.min(1000, total - rows.length);
+    const url = isBs ? `https://www.bitstamp.net/api/v2/ohlc/${sy.toLowerCase()}/?step=${T[bs] / 1000}&limit=${lim}${end ? '&end=' + Math.floor(end / 1000) : ''}`
+      : `${FUT.has(sy) ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'}/klines?symbol=${sy}&interval=${bs}&limit=${lim}${end ? '&endTime=' + end : ''}`;
+    const r = await fetch(url);
     if (!r.ok) { if (!rows.length) return null; break; }
-    const kl = await r.json(); if (!kl.length) break;
+    const j = await r.json(), kl = isBs ? ((j.data && j.data.ohlc) || []).map(x => [+x.timestamp * 1000, x.open, x.high, x.low, x.close, x.volume]) : j;
+    if (!kl.length) break;
     rows = kl.map(x => ({ t: x[0], o: +x[1], h: +x[2], l: +x[3], c: +x[4], v: +x[5] })).concat(rows); end = kl[0][0] - 1;
   }
   if (k > 1) {                                // juntar velas base en grupos de la temporalidad pedida
@@ -326,6 +333,71 @@ async function rsiCheck() {
 }
 setInterval(rsiCheck, 5000);
 
+// ---- Patrones armónicos: se revisa al cerrar cada vela; avisa cuando el precio se acerca a la zona de giro (PRZ)
+const harmDone = {}, harmSeen = {};
+async function harmCheck() {
+  try {
+    const us = users(), want = {};
+    for (const u of Object.keys(st)) {
+      const g = st[u].harm; if (!g || !g.on || !has(us, u) || !isActive(us[u])) continue;
+      for (const tf of g.tfs) if (tfMs(tf)) (want[tf] = want[tf] || []).push(u);
+    }
+    for (const tf of Object.keys(want)) {
+      const ms = tfMs(tf), lastOpen = Math.floor((Date.now() - 3000) / ms) * ms - ms;
+      for (const sy of SYMS) {
+        const key = sy + '|' + tf;
+        if (harmDone[key] === lastOpen) continue;
+        const prev = harmDone[key]; harmDone[key] = lastOpen;
+        if (prev === undefined) continue;
+        const rows = await getBars(sy, tf, 400);
+        if (!rows) { harmDone[key] = prev; continue; }
+        const i = rows.findIndex(x => x.t === lastOpen); if (i < 60) continue;
+        const h = Ind.harmonics(rows.slice(0, i + 1)); if (!h) continue;
+        const k2 = `${key}|${h.name}|${h.dir}|${h.d.toFixed(2)}`;
+        if (harmSeen[k2]) continue;                          // el mismo patrón no se repite
+        if (Object.keys(harmSeen).length > 3000) for (const k of Object.keys(harmSeen)) delete harmSeen[k];
+        harmSeen[k2] = 1;
+        const coin = sy.replace('USDT', ''), msg = { title: `Armónico ${h.name} ${h.dir === 'BUY' ? 'alcista ▲' : 'bajista ▼'} · ${coin} ${tf}`, body: `PRZ ${fmt(h.d)} · precio ${fmt(rows[i].c)} (${h.dist.toFixed(1)} %) · SL ${fmt(h.sl)} · TP1 ${fmt(h.tp1)} · ${h.strength === 'STRONG' ? 'fuerte' : 'vigilar'}` };
+        for (const u of want[tf]) notify(u, msg);
+        console.log(`armonico ${sy} ${tf}: ${msg.title}`);
+      }
+    }
+  } catch (e) { console.error('harm', e.message); }
+}
+setInterval(harmCheck, 10000);
+
+// ---- Estrategias (cruce de medias, cruce + sesión, RSI en tendencia): avisa la señal al cerrar la vela
+const stratDone = {};
+async function stratCheck() {
+  try {
+    const us = users(), want = {};
+    for (const u of Object.keys(st)) {
+      const g = st[u].strat; if (!g || !g.on || !has(us, u) || !isActive(us[u]) || !Ind.STR[g.name]) continue;
+      for (const tf of g.tfs) if (tfMs(tf)) (want[tf] = want[tf] || []).push({ u, name: g.name });
+    }
+    for (const tf of Object.keys(want)) {
+      const ms = tfMs(tf), lastOpen = Math.floor((Date.now() - 3000) / ms) * ms - ms;
+      for (const sy of SYMS) {
+        const key = sy + '|' + tf;
+        if (stratDone[key] === lastOpen) continue;
+        const prev = stratDone[key]; stratDone[key] = lastOpen;
+        if (prev === undefined) continue;
+        const rows = await getBars(sy, tf, 400);
+        if (!rows) { stratDone[key] = prev; continue; }
+        const i = rows.findIndex(x => x.t === lastOpen); if (i < 210) continue;
+        const bars = rows.slice(0, i + 1), coin = sy.replace('USDT', ''), c = bars[i].c;
+        for (const name of [...new Set(want[tf].map(w => w.name))]) {
+          const g = Ind.strat(name, bars).find(x => x.i === i); if (!g) continue;
+          const msg = { title: `${g.dir > 0 ? 'COMPRA ▲' : 'VENTA ▼'} · ${Ind.STR[name]} · ${coin} ${tf}`, body: `Cierre ${fmt(c)} · SL ${fmt(c - g.dir * g.atr * 2)} · TP ${fmt(c + g.dir * g.atr * 3)} (2× / 3× ATR)` };
+          for (const w of want[tf]) if (w.name === name) notify(w.u, msg);
+          console.log(`estrategia ${sy} ${tf}: ${msg.title}`);
+        }
+      }
+    }
+  } catch (e) { console.error('strat', e.message); }
+}
+setInterval(stratCheck, 10000);
+
 // ---- API
 const fails = new Map();
 http.createServer(async (req, res) => {
@@ -362,8 +434,21 @@ http.createServer(async (req, res) => {
     const s = U(u);
 
     if (p === '/api/logout' && req.method === 'POST') { delete sess[req._sid]; saveSess(); return send(200, { ok: 1 }); }
-    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, sig: s.sig, rsi: s.rsi, data: s.data }); }
+    if (p === '/api/me') { const ru = users()[u], nd = Object.keys(sess).filter(k => sess[k].u === u && sessAlive(sess[k], ru)).length; return send(200, { user: u, dev: { n: nd, max: maxOf(ru) }, exp: ru.exp || null, days: ru.exp ? daysLeft(ru.exp) : null, vapid: cfg.vapid.publicKey, alerts: s.alerts, move: { on: s.move.on, pct: s.move.pct }, eng: s.eng, sig: s.sig, rsi: s.rsi, harm: s.harm, strat: s.strat, data: s.data }); }
 
+    if ((p === '/api/bs/ohlc' || p === '/api/bs/ticker') && req.method === 'GET') {   // datos públicos de Bitstamp: la app los pide por aquí
+      const q = new URL(req.url, 'http://x').searchParams, pair = String(q.get('pair') || '').toUpperCase();
+      if (!BS.has(pair)) return send(400, {});
+      let url;
+      if (p === '/api/bs/ticker') url = `https://www.bitstamp.net/api/v2/ticker/${pair.toLowerCase()}/`;
+      else {
+        const step = +q.get('step'), end = +q.get('end') || 0;
+        if (!Object.values(NATIVE_BS).includes(step * 1000)) return send(400, {});
+        url = `https://www.bitstamp.net/api/v2/ohlc/${pair.toLowerCase()}/?step=${step}&limit=${Math.min(1000, Math.max(1, +q.get('limit') || 1000))}${end ? '&end=' + Math.floor(end) : ''}`;
+      }
+      const r = await fetch(url); if (!r.ok) return send(502, {});
+      const j = await r.json(); return send(200, p === '/api/bs/ticker' ? { ...j, symbol: pair } : j);
+    }
     if (p === '/api/alerts' && req.method === 'POST') {
       const a = { id: crypto.randomUUID(), s: String(body.s), p: +body.p, dir: body.dir > 0 ? 1 : -1 };
       if (!SYMS.includes(a.s) || !(a.p > 0) || s.alerts.length >= 50) return send(400, { error: 'alerta inválida' });
@@ -386,6 +471,14 @@ http.createServer(async (req, res) => {
       s.rsi = { on: !!body.on, hi, lo, tfs: tfs.length ? [...new Set(tfs)] : ['15m'] };
       for (const k of Object.keys(rsiZ)) if (k.startsWith(u + '|')) delete rsiZ[k];
       save(); return send(200, { ok: 1 });
+    }
+    if (p === '/api/strat' && req.method === 'PUT') {
+      const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => tfMs(t)).slice(0, 6);
+      s.strat = { on: !!body.on, name: Ind.STR[body.name] ? body.name : 'cruce', tfs: tfs.length ? [...new Set(tfs)] : ['15m'] }; save(); return send(200, { ok: 1 });
+    }
+    if (p === '/api/harm' && req.method === 'PUT') {
+      const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => tfMs(t)).slice(0, 6);
+      s.harm = { on: !!body.on, tfs: tfs.length ? [...new Set(tfs)] : ['1h'] }; save(); return send(200, { ok: 1 });
     }
     if (p === '/api/sig' && req.method === 'PUT') {
       const tfs = (Array.isArray(body.tfs) ? body.tfs : []).filter(t => tfMs(t)).slice(0, 6);
