@@ -205,32 +205,77 @@ const OANDA_HOST = process.env.OANDA_HOST || 'api-fxpractice.oanda.com';
 const GRAN = { 60: 'M1', 300: 'M5', 900: 'M15', 1800: 'M30', 3600: 'H1', 86400: 'D' };
 const YF = { 60: ['1m', '7d'], 300: ['5m', '60d'], 900: ['15m', '60d'], 1800: ['30m', '60d'], 3600: ['60m', '730d'], 86400: ['1d', '5y'] };
 const goldCache = {};
+// ---- Oro spot sin cuenta: Yahoo ya no ofrece XAUUSD, así que el precio spot en vivo se toma de api.gold-api.com
+// (gratis, sin clave) cada 5 s y con él se arman velas propias de 1 minuto (se guardan en data/xau1m.json).
+// El pasado anterior se completa con futuros de oro COMEX (GC=F de Yahoo) corridos a la altura del spot.
+const OWN_FILE = path.join(DIR, 'xau1m.json'), spot = { price: 0, t: 0 }, own = new Map();
+try { for (const [k, v] of JSON.parse(fs.readFileSync(OWN_FILE, 'utf8'))) own.set(+k, v); } catch (e) {}
+async function pollSpot() {
+  try {
+    const r = await fetch('https://api.gold-api.com/price/XAU'); if (!r.ok) return;
+    const j = await r.json(), p = +j.price; if (!(p > 0)) return;
+    const ua = Date.parse(j.updatedAt); if (ua && Date.now() - ua > 600000) return;   // mercado cerrado: el precio no se mueve
+    spot.price = p; spot.t = Date.now();
+    const m = Math.floor(Date.now() / 60000) * 60, c = own.get(m);
+    if (c) { c.h = Math.max(c.h, p); c.l = Math.min(c.l, p); c.c = p; } else own.set(m, { o: p, h: p, l: p, c: p });
+  } catch (e) {}
+}
+setInterval(pollSpot, 5000); pollSpot();
+setInterval(() => { try { const keep = [...own].sort((a, b) => a[0] - b[0]).slice(-4320); own.clear(); for (const [k, v] of keep) own.set(k, v); fs.writeFileSync(OWN_FILE, JSON.stringify(keep)); } catch (e) {} }, 60000);
+function ownAgg(step) {                          // velas propias de 1 min -> velas de la temporalidad pedida
+  const out = [];
+  for (const m of [...own.keys()].sort((a, b) => a - b)) {
+    const v = own.get(m), b = Math.floor(m / step) * step, L = out[out.length - 1];
+    if (L && L.t === b) { L.h = Math.max(L.h, v.h); L.l = Math.min(L.l, v.l); L.c = v.c; } else out.push({ t: b, o: v.o, h: v.h, l: v.l, c: v.c });
+  }
+  return out;
+}
+const yfCache = {};
+async function yfHist(step) {                    // historial de futuros de oro (GC=F), guardado 5 min
+  const c = yfCache[step]; if (c && Date.now() - c.t < 300000) return c.v;
+  try {
+    const [iv, rg] = YF[step]; let r;
+    for (const h of ['query1', 'query2']) {       // si un servidor de Yahoo rechaza, se prueba el otro
+      r = await fetch(`https://${h}.finance.yahoo.com/v8/finance/chart/GC%3DF?interval=${iv}&range=${rg}`, { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
+      if (r.ok) break;
+    }
+    if (!r.ok) throw new Error('yahoo ' + r.status);
+    const res = (await r.json()).chart.result[0], q = res.indicators.quote[0], ts = res.timestamp || [], v = [];
+    for (let i = 0; i < ts.length; i++) if ([q.open[i], q.high[i], q.low[i], q.close[i]].every(x => x != null)) v.push({ t: ts[i], o: q.open[i], h: q.high[i], l: q.low[i], c: q.close[i] });
+    yfCache[step] = { t: Date.now(), v }; return v;
+  } catch (e) { if (c) return c.v; throw e; }
+}
+let basisC = { v: null, t: 0 };
+async function getBasis() {                      // diferencia spot - futuros: se mide con la vela propia del mismo minuto
+  if (basisC.v !== null && Date.now() - basisC.t < 1800000) return basisC.v;
+  if (!(spot.price > 0) || Date.now() - spot.t > 120000) return basisC.v;
+  const last = (await yfHist(60)).slice(-1)[0]; if (!last) return basisC.v;
+  const o = own.get(last.t);                      // los futuros pueden venir con retraso: se compara con el spot de ese mismo minuto
+  basisC = { v: (o ? o.c : spot.price) - last.c, t: Date.now() - (o ? 0 : 1500000) };   // sin vela propia del mismo minuto se vuelve a medir en 5 min
+  return basisC.v;
+}
 async function goldCandles(step, o = {}) {       // -> { ohlc: [{timestamp, open, high, low, close, volume}] }: las últimas `limit` velas hasta `end` (segundos)
   const limit = Math.min(1000, o.limit || 1000), end = o.end || 0, tok = oandaToken(), key = `${tok ? 'o' : 'y'}|${step}|${limit}|${end}`;
   const c = goldCache[key], ttl = end ? 60000 : (step <= 300 ? 2000 : 5000);
-  if (c && Date.now() - c.t < ttl) return c.v;
+  if (tok && c && Date.now() - c.t < ttl) return c.v;
   try {
     let out = [];
-    if (tok) {
+    if (tok) {                                    // OANDA (la misma fuente que TradingView)
       const r = await fetch(`https://${OANDA_HOST}/v3/instruments/XAU_USD/candles?granularity=${GRAN[step]}&count=${limit}&price=M&dateTimeFormat=UNIX${end ? '&to=' + end : ''}`, { headers: { Authorization: 'Bearer ' + tok } });
       if (!r.ok) throw new Error('oanda ' + r.status);
       out = ((await r.json()).candles || []).filter(x => x.mid).map(x => ({ timestamp: String(Math.floor(+x.time)), open: x.mid.o, high: x.mid.h, low: x.mid.l, close: x.mid.c, volume: x.volume || 0 }));
-    } else {
-      const [iv, rg] = YF[step];
-      let r;
-      for (const h of ['query1', 'query2']) {     // si un servidor de Yahoo rechaza, se prueba el otro
-        r = await fetch(`https://${h}.finance.yahoo.com/v8/finance/chart/XAUUSD%3DX?interval=${iv}&range=${rg}`, { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
-        if (r.ok) break;
-      }
-      if (!r.ok) throw new Error('yahoo ' + r.status);
-      const res = (await r.json()).chart.result[0], q = res.indicators.quote[0], ts = res.timestamp || [];
-      for (let i = 0; i < ts.length; i++) if ([q.open[i], q.high[i], q.low[i], q.close[i]].every(v => v != null)) out.push({ timestamp: String(ts[i]), open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i], volume: (q.volume && q.volume[i]) || 0 });
-      if (end) out = out.filter(x => +x.timestamp <= end);
-      out = out.slice(-limit);
+      if (Object.keys(goldCache).length > 200) for (const k of Object.keys(goldCache)) delete goldCache[k];
+      const v = { ohlc: out }; goldCache[key] = { t: Date.now(), v }; return v;
     }
-    if (Object.keys(goldCache).length > 200) for (const k of Object.keys(goldCache)) delete goldCache[k];
-    const v = { ohlc: out }; goldCache[key] = { t: Date.now(), v }; return v;
-  } catch (e) {                                  // si la fuente falla se usa la última respuesta guardada
+    let hist = [], err = null;                    // sin token: velas propias (spot) + pasado de futuros ajustado
+    try { hist = await yfHist(step); } catch (e) { err = e; }
+    const b = (await getBasis().catch(() => null)) || 0, oa = ownAgg(step);
+    const cut = !own.size ? Infinity : hist.length ? Math.ceil(Math.min(...own.keys()) / step) * step : 0;   // sin historial de futuros se usan solo las velas propias
+    let all = hist.filter(x => x.t < cut).map(x => ({ t: x.t, o: x.o + b, h: x.h + b, l: x.l + b, c: x.c + b })).concat(oa.filter(x => x.t >= cut));
+    if (!all.length) throw err || new Error('sin datos del oro');
+    if (end) all = all.filter(x => x.t <= end);
+    return { ohlc: all.slice(-limit).map(x => ({ timestamp: String(x.t), open: x.o, high: x.h, low: x.l, close: x.c, volume: 0 })) };
+  } catch (e) {
     if (Date.now() - (goldCandles.lastLog || 0) > 60000) { goldCandles.lastLog = Date.now(); console.error('oro:', e.message); }   // queda en el registro del servicio
     if (c) return c.v; throw e;
   }

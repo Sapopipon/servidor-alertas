@@ -74,8 +74,11 @@ Tu dirección será: https://tradin.conectando.top  (dominio en Cloudflare con p
 
 
 ORO XAUUSD (spot, como TradingView)
-  - Sin configurar nada, el servidor usa Yahoo Finance (gratis, sin clave; no es oficial y puede limitar el uso).
-  - Para el MISMO precio que TradingView (OANDA): crea una cuenta demo gratis en OANDA, en "Manage API Access"
+  - Yahoo ya no ofrece el oro spot (XAUUSD=X da error 404). Sin configurar nada, el servidor toma el precio spot en vivo de
+    api.gold-api.com (gratis, sin clave) cada 5 segundos y arma velas propias de 1 minuto (se guardan en data/xau1m.json).
+    Lo anterior al arranque se completa con futuros de oro COMEX (GC=F, de Yahoo) ajustados a la altura del spot: es aproximado.
+    Prueba desde el VPS:  curl -s https://api.gold-api.com/price/XAU    (debe mostrar un JSON con "price")
+  - Para el MISMO precio e historial que TradingView (OANDA): crea una cuenta demo gratis en OANDA, en "Manage API Access"
     genera un token y en el VPS ejecuta:
         echo "TU_TOKEN" > /opt/servidor/data/oanda.token && chown alertas /opt/servidor/data/oanda.token && systemctl restart alertas
     (para una cuenta real: OANDA_HOST=api-fxtrade.oanda.com en el servicio).
